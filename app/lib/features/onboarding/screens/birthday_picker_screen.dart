@@ -163,27 +163,18 @@ class _BirthdayPickerScreenState extends ConsumerState<BirthdayPickerScreen> {
     });
 
     try {
-      if (state.mode == OnboardingMode.create) {
-        await FfiBridge.createWallet(
-          name: 'My Pirate Wallet'.tr,
-          entropyLen: 256,
-          birthday: selectedHeight,
-        );
-      } else {
-        if (state.mnemonic == null || state.mnemonic!.isEmpty) {
-          throw StateError('Mnemonic not provided for restore'.tr);
-        }
+      final onboardingNotifier = ref.read(
+        onboardingControllerProvider.notifier,
+      );
+      final walletName = state.mode == OnboardingMode.create
+          ? 'My Pirate Wallet'.tr
+          : 'Restored Wallet'.tr;
 
-        await FfiBridge.restoreWallet(
-          name: 'Restored Wallet'.tr,
-          mnemonic: state.mnemonic!,
-          birthday: selectedHeight,
-        );
-      }
+      await onboardingNotifier.complete(walletName);
 
-      ref.read(onboardingControllerProvider.notifier)
-        ..setBirthdayHeight(selectedHeight)
-        ..nextStep();
+      ref
+          .read(onboardingControllerProvider.notifier)
+          .setBirthdayHeight(selectedHeight);
 
       ref.invalidate(walletsExistProvider);
       final walletsExist = await ref.read(walletsExistProvider.future);

@@ -409,6 +409,18 @@ impl TransportManager {
         url: &str,
         headers: &[(String, String)],
     ) -> Result<Vec<u8>> {
+        let parsed_url = reqwest::Url::parse(url)
+            .map_err(|e| Error::Network(format!("Invalid URL '{}': {}", url, e)))?;
+        let host = parsed_url.host_str().unwrap_or("");
+
+        if is_local_host(host) {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .map_err(|e| Error::Network(format!("Failed to create direct client: {}", e)))?;
+            return fetch_url_bytes_with_client(&client, url, headers).await;
+        }
+
         let config = { self.config.lock().await.clone() };
 
         match config.mode {
@@ -453,6 +465,11 @@ impl TransportManager {
             let dns_config = dns_config.clone();
             let socks5_config = socks5_config.clone();
             async move {
+                let (host, _) = uri_host_port(&uri)?;
+                if is_local_host(&host) {
+                    return connect_direct(dns_config, mode, uri).await;
+                }
+
                 match mode {
                     TransportMode::Tor => {
                         let tor = tor_client.ok_or_else(|| {
@@ -486,6 +503,11 @@ impl TransportManager {
     /// Open a raw stream using the configured transport mode.
     async fn open_stream(&self, host: &str, port: u16) -> Result<BoxedStream> {
         let config = { self.config.lock().await.clone() };
+
+        if is_local_host(host) {
+            return connect_direct_stream(config.dns_config, host, port).await;
+        }
+
         let tor_client = { self.tor_client.lock().await.clone() };
         let i2p_client = { self.i2p_client.lock().await.clone() };
 
@@ -717,6 +739,33 @@ async fn fetch_url_bytes_via_tor(
         "Too many redirects while fetching '{}'",
         url
     )))
+}
+
+/// Check if a host is a local/private address that should bypass Tor/proxies.
+///
+/// Covers loopback (`127.0.0.0/8`, `::1`), RFC1918 private ranges, link-local
+/// addresses, IPv6 unique-local/link-local, `localhost`, and `*.local` hosts.
+/// Such endpoints cannot be reached through privacy transports (Tor/I2P) or
+/// remote SOCKS5 proxies and must use a direct connection.
+pub fn is_local_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".local") {
+        return true;
+    }
+
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(ipv4) => {
+                ipv4.is_loopback() || ipv4.is_private() || ipv4.is_link_local()
+            }
+            std::net::IpAddr::V6(ipv6) => {
+                ipv6.is_loopback() ||
+                (ipv6.segments()[0] & 0xfe00) == 0xfc00 || // Unique Local
+                (ipv6.segments()[0] & 0xffc0) == 0xfe80 // Link Local
+            }
+        }
+    } else {
+        false
+    }
 }
 
 async fn fetch_url_once_via_tor(
@@ -1062,6 +1111,29 @@ async fn connect_i2p_stream(i2p: I2pClient, host: &str, port: u16) -> Result<Box
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_local_host() {
+        // Loopback / localhost
+        assert!(is_local_host("127.0.0.1"));
+        assert!(is_local_host("localhost"));
+        assert!(is_local_host("LOCALHOST"));
+        assert!(is_local_host("::1"));
+        assert!(is_local_host("mynode.local"));
+        assert!(is_local_host("MyNode.LOCAL"));
+        // Private (RFC1918) and link-local
+        assert!(is_local_host("10.0.0.5"));
+        assert!(is_local_host("192.168.1.10"));
+        assert!(is_local_host("172.16.4.4"));
+        assert!(is_local_host("169.254.1.1"));
+        // IPv6 unique-local / link-local
+        assert!(is_local_host("fd00::1"));
+        assert!(is_local_host("fe80::1"));
+        // Public hosts are not local
+        assert!(!is_local_host("64.23.167.130"));
+        assert!(!is_local_host("lightd.example.com"));
+        assert!(!is_local_host("8.8.8.8"));
+    }
 
     #[test]
     fn test_transport_mode_privacy() {

@@ -27,5 +27,7 @@ pub use tls::TlsPinning;
 // Re-export CertificatePin from tls module
 pub use crate::tls::CertificatePin;
 pub use tor::{TorBridgeConfig, TorBridgeTransport, TorClient, TorConfig, TorStatus};
-pub use transport::{Socks5Config, TransportConfig, TransportManager, TransportMode};
+pub use transport::{
+    is_local_host, Socks5Config, TransportConfig, TransportManager, TransportMode,
+};
 pub use transport_config::{StoredTransportConfig, TransportConfigStorage};

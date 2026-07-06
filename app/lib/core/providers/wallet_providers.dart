@@ -131,6 +131,23 @@ final activeWalletMetaProvider = Provider<WalletMeta?>((ref) {
   );
 });
 
+/// Network type for a specific wallet id.
+///
+/// Falls back to `'mainnet'` when the wallet list is not yet loaded or the
+/// wallet cannot be found, so callers can rely on a non-null network type.
+final walletNetworkTypeProvider = Provider.family<String, WalletId?>((
+  ref,
+  walletId,
+) {
+  final wallets = ref.watch(walletsProvider).value ?? const <WalletMeta>[];
+  for (final wallet in wallets) {
+    if (wallet.id == walletId) {
+      return wallet.networkType ?? 'mainnet';
+    }
+  }
+  return 'mainnet';
+});
+
 /// Refresh wallets list
 final refreshWalletsProvider = Provider<void Function()>((ref) {
   return () {
@@ -171,6 +188,11 @@ final createWalletProvider =
         int entropyLen,
         int? birthday,
         MnemonicLanguage? mnemonicLanguage,
+        String? networkType,
+        String? endpoint,
+        int? overwinterHeight,
+        int? saplingHeight,
+        int? orchardHeight,
       })
     >((ref) {
       return ({
@@ -178,12 +200,22 @@ final createWalletProvider =
         int entropyLen = 256,
         int? birthday,
         MnemonicLanguage? mnemonicLanguage,
+        String? networkType,
+        String? endpoint,
+        int? overwinterHeight,
+        int? saplingHeight,
+        int? orchardHeight,
       }) async {
         final walletId = await FfiBridge.createWallet(
           name: name,
           entropyLen: entropyLen,
           birthday: birthday,
           mnemonicLanguage: mnemonicLanguage,
+          networkType: networkType,
+          endpoint: endpoint,
+          overwinterHeight: overwinterHeight,
+          saplingHeight: saplingHeight,
+          orchardHeight: orchardHeight,
         );
 
         // Set as active
@@ -206,6 +238,11 @@ final restoreWalletProvider =
         required String mnemonic,
         int? birthday,
         MnemonicLanguage? mnemonicLanguage,
+        String? networkType,
+        String? endpoint,
+        int? overwinterHeight,
+        int? saplingHeight,
+        int? orchardHeight,
       })
     >((ref) {
       return ({
@@ -213,12 +250,22 @@ final restoreWalletProvider =
         required String mnemonic,
         int? birthday,
         MnemonicLanguage? mnemonicLanguage,
+        String? networkType,
+        String? endpoint,
+        int? overwinterHeight,
+        int? saplingHeight,
+        int? orchardHeight,
       }) async {
         final walletId = await FfiBridge.restoreWallet(
           name: name,
           mnemonic: mnemonic,
           birthday: birthday,
           mnemonicLanguage: mnemonicLanguage,
+          networkType: networkType,
+          endpoint: endpoint,
+          overwinterHeight: overwinterHeight,
+          saplingHeight: saplingHeight,
+          orchardHeight: orchardHeight,
         );
 
         // Set as active
@@ -241,6 +288,11 @@ final importViewingWalletProvider =
         String? saplingViewingKey,
         String? orchardViewingKey,
         required int birthday,
+        String? networkType,
+        String? endpoint,
+        int? overwinterHeight,
+        int? saplingHeight,
+        int? orchardHeight,
       })
     >((ref) {
       return ({
@@ -248,12 +300,22 @@ final importViewingWalletProvider =
         String? saplingViewingKey,
         String? orchardViewingKey,
         required int birthday,
+        String? networkType,
+        String? endpoint,
+        int? overwinterHeight,
+        int? saplingHeight,
+        int? orchardHeight,
       }) async {
         final walletId = await FfiBridge.importViewingWallet(
           name: name,
           saplingViewingKey: saplingViewingKey,
           orchardViewingKey: orchardViewingKey,
           birthday: birthday,
+          networkType: networkType,
+          endpoint: endpoint,
+          overwinterHeight: overwinterHeight,
+          saplingHeight: saplingHeight,
+          orchardHeight: orchardHeight,
         );
 
         // Set as active

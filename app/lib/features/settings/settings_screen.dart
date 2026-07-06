@@ -17,6 +17,7 @@ import '../../core/crypto/mnemonic_language.dart';
 import '../../core/providers/wallet_providers.dart';
 import 'providers/preferences_providers.dart';
 import 'providers/transport_providers.dart';
+import 'providers/developer_mode_provider.dart';
 import '../../ui/molecules/p_list_tile.dart';
 import '../../ui/molecules/connection_status_indicator.dart';
 import '../../ui/molecules/wallet_switcher.dart';
@@ -117,8 +118,18 @@ class SettingsScreen extends ConsumerWidget {
             Consumer(
               builder: (context, ref, _) {
                 final endpointAsync = ref.watch(lightdEndpointConfigProvider);
+                final networkInfoAsync = ref.watch(networkInfoProvider);
                 final subtitle = endpointAsync.when(
-                  data: (config) => config.displayString,
+                  data: (config) {
+                    final nodeStr = config.displayString;
+                    return networkInfoAsync.when(
+                      data: (info) => info.name == 'mainnet'
+                          ? nodeStr
+                          : '${info.name.toUpperCase()} - $nodeStr',
+                      loading: () => nodeStr,
+                      error: (_, _) => nodeStr,
+                    );
+                  },
                   loading: () => 'Loading...'.tr,
                   error: (_, _) => '64.23.167.130:9067',
                 );
@@ -374,19 +385,44 @@ class SettingsScreen extends ConsumerWidget {
         _SettingsSection(
           title: 'About'.tr,
           children: [
-            Consumer(
-              builder: (context, ref, _) {
-                final versionAsync = ref.watch(appVersionProvider);
-                final subtitle = versionAsync.when(
-                  data: (value) => value,
-                  loading: () => 'Loading...'.tr,
-                  error: (_, _) => 'Unknown'.tr,
-                );
-                return PListTile(
-                  leading: const Icon(Icons.info_outlined),
-                  title: 'Version'.tr,
-                  subtitle: subtitle,
-                  trailing: null,
+            StatefulBuilder(
+              builder: (context, setState) {
+                int versionTaps = 0;
+                return Consumer(
+                  builder: (context, ref, _) {
+                    final versionAsync = ref.watch(appVersionProvider);
+                    final isDevMode = ref.watch(developerModeProvider);
+                    final subtitle = versionAsync.when(
+                      data: (value) =>
+                          value + (isDevMode ? ' (Dev Mode)'.tr : ''),
+                      loading: () => 'Loading...'.tr,
+                      error: (_, _) => 'Unknown'.tr,
+                    );
+                    return PListTile(
+                      leading: const Icon(Icons.info_outlined),
+                      title: 'Version'.tr,
+                      subtitle: subtitle,
+                      onTap: () {
+                        versionTaps++;
+                        if (versionTaps >= 7) {
+                          versionTaps = 0;
+                          ref.read(developerModeProvider.notifier).toggle();
+                          final newDevMode = !isDevMode;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                newDevMode
+                                    ? 'Developer Mode Enabled'.tr
+                                    : 'Developer Mode Disabled'.tr,
+                              ),
+                              backgroundColor: AppColors.info,
+                            ),
+                          );
+                        }
+                      },
+                      trailing: null,
+                    );
+                  },
                 );
               },
             ),

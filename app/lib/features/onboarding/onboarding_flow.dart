@@ -12,6 +12,9 @@ import '../../core/ffi/ffi_bridge.dart';
 import '../../core/ffi/generated/models.dart';
 import '../../core/services/birthday_update_service.dart';
 
+/// Pirate network types
+enum PirateNetwork { mainnet, testnet, regtest }
+
 /// Onboarding steps
 enum OnboardingStep {
   welcome,
@@ -42,6 +45,11 @@ class OnboardingState {
   final bool biometricsEnabled;
   final int? birthdayHeight;
   final bool seedBackedUp;
+  final PirateNetwork network;
+  final String? customEndpoint;
+  final int? overwinterHeight;
+  final int? saplingHeight;
+  final int? orchardHeight;
 
   const OnboardingState({
     this.currentStep = OnboardingStep.welcome,
@@ -52,6 +60,11 @@ class OnboardingState {
     this.biometricsEnabled = false,
     this.birthdayHeight,
     this.seedBackedUp = false,
+    this.network = PirateNetwork.mainnet,
+    this.customEndpoint,
+    this.overwinterHeight,
+    this.saplingHeight,
+    this.orchardHeight,
   });
 
   OnboardingState copyWith({
@@ -63,6 +76,11 @@ class OnboardingState {
     bool? biometricsEnabled,
     int? birthdayHeight,
     bool? seedBackedUp,
+    PirateNetwork? network,
+    String? customEndpoint,
+    int? overwinterHeight,
+    int? saplingHeight,
+    int? orchardHeight,
   }) {
     return OnboardingState(
       currentStep: currentStep ?? this.currentStep,
@@ -73,6 +91,11 @@ class OnboardingState {
       biometricsEnabled: biometricsEnabled ?? this.biometricsEnabled,
       birthdayHeight: birthdayHeight ?? this.birthdayHeight,
       seedBackedUp: seedBackedUp ?? this.seedBackedUp,
+      network: network ?? this.network,
+      customEndpoint: customEndpoint ?? this.customEndpoint,
+      overwinterHeight: overwinterHeight ?? this.overwinterHeight,
+      saplingHeight: saplingHeight ?? this.saplingHeight,
+      orchardHeight: orchardHeight ?? this.orchardHeight,
     );
   }
 
@@ -165,6 +188,22 @@ class OnboardingController extends Notifier<OnboardingState> {
     state = state.copyWith(birthdayHeight: height);
   }
 
+  void setNetwork(PirateNetwork network) {
+    state = state.copyWith(network: network);
+  }
+
+  void setCustomEndpoint(String? endpoint) {
+    state = state.copyWith(customEndpoint: endpoint);
+  }
+
+  void setActivationHeights({int? overwinter, int? sapling, int? orchard}) {
+    state = state.copyWith(
+      overwinterHeight: overwinter,
+      saplingHeight: sapling,
+      orchardHeight: orchard,
+    );
+  }
+
   void markSeedBackedUp() {
     state = state.copyWith(seedBackedUp: true);
   }
@@ -186,7 +225,21 @@ class OnboardingController extends Notifier<OnboardingState> {
   }
 
   void reset({OnboardingStep startAt = OnboardingStep.createOrImport}) {
-    state = OnboardingState(currentStep: startAt);
+    // Preserve the developer-mode network selection, custom endpoint, and
+    // activation-height overrides across resets. The create/import flows reset
+    // onboarding state right before they advance, and without carrying these
+    // over the user's chosen network (e.g. regtest/testnet), lightwalletd
+    // endpoint, and custom Overwinter/Sapling/Orchard heights would be silently
+    // discarded, causing the wallet to always be created on mainnet with the
+    // built-in activation heights.
+    state = OnboardingState(
+      currentStep: startAt,
+      network: state.network,
+      customEndpoint: state.customEndpoint,
+      overwinterHeight: state.overwinterHeight,
+      saplingHeight: state.saplingHeight,
+      orchardHeight: state.orchardHeight,
+    );
   }
 
   /// Complete onboarding and create/import wallet
@@ -194,6 +247,13 @@ class OnboardingController extends Notifier<OnboardingState> {
     final mode = state.mode;
     if (mode == null) {
       throw StateError('Onboarding mode not selected');
+    }
+
+    String finalWalletName = walletName;
+    if (state.network == PirateNetwork.regtest) {
+      finalWalletName = '$walletName [REGTEST]';
+    } else if (state.network == PirateNetwork.testnet) {
+      finalWalletName = '$walletName [TESTNET]';
     }
 
     switch (mode) {
@@ -213,16 +273,26 @@ class OnboardingController extends Notifier<OnboardingState> {
         final WalletId walletId;
         if (state.mnemonic != null && state.mnemonic!.isNotEmpty) {
           walletId = await ref.read(restoreWalletProvider)(
-            name: walletName,
+            name: finalWalletName,
             mnemonic: state.mnemonic!,
             birthday: birthday,
             mnemonicLanguage: state.mnemonicLanguage,
+            networkType: state.network.name,
+            endpoint: state.customEndpoint,
+            overwinterHeight: state.overwinterHeight,
+            saplingHeight: state.saplingHeight,
+            orchardHeight: state.orchardHeight,
           );
         } else {
           walletId = await ref.read(createWalletProvider)(
-            name: walletName,
+            name: finalWalletName,
             birthday: birthday,
             mnemonicLanguage: state.mnemonicLanguage,
+            networkType: state.network.name,
+            endpoint: state.customEndpoint,
+            overwinterHeight: state.overwinterHeight,
+            saplingHeight: state.saplingHeight,
+            orchardHeight: state.orchardHeight,
           );
         }
         if (resolution?.timedOut ?? false) {
@@ -242,10 +312,15 @@ class OnboardingController extends Notifier<OnboardingState> {
           throw StateError('Mnemonic not provided for restore');
         }
         await ref.read(restoreWalletProvider)(
-          name: walletName,
+          name: finalWalletName,
           mnemonic: mnemonic,
           birthday: state.birthdayHeight,
           mnemonicLanguage: state.mnemonicLanguage,
+          networkType: state.network.name,
+          endpoint: state.customEndpoint,
+          overwinterHeight: state.overwinterHeight,
+          saplingHeight: state.saplingHeight,
+          orchardHeight: state.orchardHeight,
         );
         break;
       case OnboardingMode.watchOnly:
@@ -276,11 +351,24 @@ class OnboardingController extends Notifier<OnboardingState> {
     var attempt = 0;
     final start = DateTime.now();
 
+    final networkType = state.network.name;
+    final endpoint = state.customEndpoint;
+
+    // Regtest chains start from genesis and are typically local nodes that are
+    // unreachable through privacy transports. Skip the (potentially slow) tip
+    // probe and use the genesis-based fallback height immediately so wallet
+    // creation does not block on an unreachable endpoint.
+    if (state.network == PirateNetwork.regtest) {
+      return _BirthdayResolution(height: fallbackHeight, timedOut: false);
+    }
+
     while (DateTime.now().difference(start) < maxWait) {
       int? height;
       try {
-        height = await BirthdayUpdateService.fetchLatestBirthdayHeight()
-            .timeout(fetchTimeout);
+        height = await BirthdayUpdateService.fetchLatestBirthdayHeight(
+          networkType: networkType,
+          endpoint: endpoint,
+        ).timeout(fetchTimeout);
       } catch (_) {
         height = null;
       }
@@ -300,6 +388,9 @@ class OnboardingController extends Notifier<OnboardingState> {
   }
 
   Future<int> _resolveBirthdayFallbackHeight() async {
+    if (state.network == PirateNetwork.regtest) {
+      return 1; // Default for Regtest
+    }
     try {
       final fallback = await FfiBridge.getDefaultBirthdayHeight().timeout(
         const Duration(seconds: 3),

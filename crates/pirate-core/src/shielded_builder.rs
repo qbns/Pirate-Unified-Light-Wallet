@@ -23,73 +23,10 @@ use zcash_primitives::transaction::{
     TxId,
 };
 use zcash_proofs::prover::LocalTxProver;
-use zcash_protocol::{
-    consensus::{BlockHeight, NetworkType as ConsensusNetworkType, NetworkUpgrade, Parameters},
-    memo::MemoBytes,
-    value::Zatoshis as Amount,
-};
+use zcash_protocol::{consensus::BlockHeight, memo::MemoBytes, value::Zatoshis as Amount};
 use zcash_transparent::builder::TransparentSigningSet;
 
-/// Pirate Chain network parameters
-#[derive(Clone, Debug)]
-pub struct PirateNetwork {
-    network: Network,
-}
-
-impl PirateNetwork {
-    /// Create parameters for the given network.
-    pub fn new(network_type: NetworkType) -> Self {
-        Self {
-            network: Network::from_type(network_type),
-        }
-    }
-
-    /// Mainnet parameters.
-    pub fn mainnet() -> Self {
-        Self::new(NetworkType::Mainnet)
-    }
-
-    fn network_type(&self) -> NetworkType {
-        self.network.network_type
-    }
-}
-
-impl Default for PirateNetwork {
-    fn default() -> Self {
-        Self::mainnet()
-    }
-}
-
-impl Parameters for PirateNetwork {
-    fn network_type(&self) -> ConsensusNetworkType {
-        match self.network.network_type {
-            NetworkType::Mainnet => ConsensusNetworkType::Main,
-            NetworkType::Testnet => ConsensusNetworkType::Test,
-            NetworkType::Regtest => ConsensusNetworkType::Regtest,
-        }
-    }
-
-    fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
-        match nu {
-            NetworkUpgrade::Overwinter => match self.network.network_type {
-                NetworkType::Mainnet => Some(BlockHeight::from_u32(152_855)),
-                NetworkType::Testnet => Some(BlockHeight::from_u32(207_500)),
-                NetworkType::Regtest => Some(BlockHeight::from_u32(50)),
-            },
-            NetworkUpgrade::Sapling => match self.network.network_type {
-                NetworkType::Mainnet => Some(BlockHeight::from_u32(152_855)),
-                NetworkType::Testnet => Some(BlockHeight::from_u32(280_000)),
-                NetworkType::Regtest => Some(BlockHeight::from_u32(100)),
-            },
-            NetworkUpgrade::Nu5 => self
-                .network
-                .orchard_activation_height
-                .map(BlockHeight::from_u32),
-            #[allow(unreachable_patterns)]
-            _ => None,
-        }
-    }
-}
+use crate::network::PirateNetwork;
 
 /// Shielded transaction output (Sapling or Orchard)
 #[derive(Debug, Clone)]
@@ -214,6 +151,16 @@ impl ShieldedBuilder {
             outputs: Vec::new(),
             fee_override: None,
             network: PirateNetwork::new(network_type),
+            auto_consolidation_extra_limit: 0,
+        }
+    }
+
+    /// Create new shielded transaction builder from a custom network configuration.
+    pub fn from_network(network: Network) -> Self {
+        Self {
+            outputs: Vec::new(),
+            fee_override: None,
+            network: PirateNetwork::from_network(network),
             auto_consolidation_extra_limit: 0,
         }
     }
@@ -402,10 +349,8 @@ impl ShieldedBuilder {
             .outputs
             .iter()
             .any(|o| matches!(o, ShieldedOutput::Sapling { .. }));
-        let use_sapling_internal_change = crate::sapling_internal_change_active(
-            self.network.network_type(),
-            u64::from(target_height),
-        );
+        let use_sapling_internal_change =
+            crate::sapling_internal_change_active(self.network.network(), u64::from(target_height));
 
         // Recalculate fee with actual input count
         let actual_fee = match self.fee_override {

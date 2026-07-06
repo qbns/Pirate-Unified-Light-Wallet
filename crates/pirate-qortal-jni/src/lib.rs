@@ -170,6 +170,11 @@ fn initialize_from_seed(server_uri: String, seed: String, birthday: String) -> R
                 mnemonic: seed.clone(),
                 birthday_opt: Some(birthday),
                 mnemonic_language: Some(MnemonicLanguage::English),
+                network_type_opt: None,
+                endpoint_opt: None,
+                overwinter_height_opt: None,
+                sapling_height_opt: None,
+                orchard_height_opt: None,
             })?)?;
         wallet_meta_by_id(&wallet_id)?
     };
@@ -218,6 +223,11 @@ fn create_wallet(server_uri: String) -> Result<String> {
         name: "Qortal wallet".to_string(),
         birthday_opt: Some(birthday),
         mnemonic_language: Some(MnemonicLanguage::English),
+        network_type_opt: None,
+        endpoint_opt: None,
+        overwinter_height_opt: None,
+        sapling_height_opt: None,
+        orchard_height_opt: None,
     })?)?;
     let wallet = wallet_meta_by_id(&wallet_id)?;
     let seed: String = serde_json::from_value(execute(WalletServiceRequest::ExportSeedRaw {
