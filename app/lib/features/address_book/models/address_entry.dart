@@ -2,6 +2,7 @@
 library;
 
 import 'package:flutter/material.dart';
+import '../../../core/errors/transaction_errors.dart';
 
 import '../../../core/i18n/arb_text_localizer.dart';
 
@@ -179,7 +180,7 @@ class AddressEntry {
   }
 
   /// Validate entry
-  List<String> validate() {
+  List<String> validate([String? networkType]) {
     final errors = <String>[];
 
     if (label.isEmpty) {
@@ -192,8 +193,15 @@ class AddressEntry {
       );
     }
 
-    if (!address.startsWith('zs1')) {
-      errors.add('Address must be a Sapling address (zs1...)'.tr);
+    final addressError = TransactionErrorMapper.validateAddress(
+      address,
+      networkType,
+    );
+    if (addressError != null) {
+      errors.add(addressError.message);
+      if (addressError.suggestion != null) {
+        errors.add(addressError.suggestion!);
+      }
     }
 
     if (notes != null && notes!.length > kMaxNotesLength) {

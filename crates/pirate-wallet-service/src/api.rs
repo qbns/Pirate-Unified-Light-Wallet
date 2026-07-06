@@ -27,8 +27,8 @@ use pirate_core::keys::{
     OrchardExtendedFullViewingKey, OrchardExtendedSpendingKey, OrchardPaymentAddress,
     PaymentAddress,
 };
-use pirate_core::transaction::PirateNetwork;
 use pirate_core::wallet::Wallet;
+use pirate_core::PirateNetwork;
 use pirate_core::{
     inspect_mnemonic as inspect_mnemonic_core, mnemonic::canonicalize_mnemonic,
     mnemonic::convert_mnemonic_language as convert_mnemonic_language_core, MnemonicInspection,
@@ -639,13 +639,45 @@ fn log_orchard_address_samples(_wallet_id: &WalletId) {
 ///
 /// Always generates a 24-word mnemonic seed phrase for new wallets.
 /// For restoring wallets with 12 or 18 word seeds, use `restore_wallet()`.
+#[allow(clippy::too_many_arguments)]
 pub fn create_wallet(
     name: String,
-    _entropy_len: Option<u32>, // Deprecated: always generates 24-word seed
+    entropy_len: Option<u32>,
     birthday_opt: Option<u32>,
     mnemonic_language: Option<MnemonicLanguage>,
+    network_type: Option<String>,
+    endpoint: Option<String>,
+    overwinter_height_opt: Option<u32>,
+    sapling_height_opt: Option<u32>,
+    orchard_height_opt: Option<u32>,
 ) -> Result<WalletId> {
-    provisioning::create_wallet(name, _entropy_len, birthday_opt, mnemonic_language)
+    let mut network_type_opt = network_type;
+    let mut clean_name = name.clone();
+    if network_type_opt.is_none() {
+        if clean_name.contains("[REGTEST]") {
+            network_type_opt = Some("regtest".to_string());
+            clean_name = clean_name
+                .replace(" [REGTEST]", "")
+                .replace("[REGTEST]", "");
+        } else if clean_name.contains("[TESTNET]") {
+            network_type_opt = Some("testnet".to_string());
+            clean_name = clean_name
+                .replace(" [TESTNET]", "")
+                .replace("[TESTNET]", "");
+        }
+    }
+
+    provisioning::create_wallet(
+        clean_name,
+        entropy_len,
+        birthday_opt,
+        mnemonic_language,
+        network_type_opt,
+        endpoint,
+        overwinter_height_opt,
+        sapling_height_opt,
+        orchard_height_opt,
+    )
 }
 
 /// Restore wallet from mnemonic
@@ -653,13 +685,45 @@ pub fn create_wallet(
 /// Supports restoring wallets with 12, 18, or 24 word mnemonic seeds
 /// (for backward compatibility with old wallets that used 12 or 18 word seeds).
 /// New wallets created with `create_wallet()` always use 24-word seeds.
+#[allow(clippy::too_many_arguments)]
 pub fn restore_wallet(
     name: String,
     mnemonic: String,
     birthday_opt: Option<u32>,
     mnemonic_language: Option<MnemonicLanguage>,
+    network_type: Option<String>,
+    endpoint: Option<String>,
+    overwinter_height_opt: Option<u32>,
+    sapling_height_opt: Option<u32>,
+    orchard_height_opt: Option<u32>,
 ) -> Result<WalletId> {
-    provisioning::restore_wallet(name, mnemonic, birthday_opt, mnemonic_language)
+    let mut network_type_opt = network_type;
+    let mut clean_name = name.clone();
+    if network_type_opt.is_none() {
+        if clean_name.contains("[REGTEST]") {
+            network_type_opt = Some("regtest".to_string());
+            clean_name = clean_name
+                .replace(" [REGTEST]", "")
+                .replace("[REGTEST]", "");
+        } else if clean_name.contains("[TESTNET]") {
+            network_type_opt = Some("testnet".to_string());
+            clean_name = clean_name
+                .replace(" [TESTNET]", "")
+                .replace("[TESTNET]", "");
+        }
+    }
+
+    provisioning::restore_wallet(
+        clean_name,
+        mnemonic,
+        birthday_opt,
+        mnemonic_language,
+        network_type_opt,
+        endpoint,
+        overwinter_height_opt,
+        sapling_height_opt,
+        orchard_height_opt,
+    )
 }
 
 /// Check if wallet registry database file exists (without opening it)
@@ -1303,13 +1367,29 @@ pub fn export_orchard_viewing_key(wallet_id: WalletId) -> Result<String> {
 ///
 /// Supports Sapling viewing keys (zxviews...) and Orchard extended viewing keys (bech32).
 /// If both are provided, creates a watch-only wallet that can view both Sapling and Orchard transactions.
+#[allow(clippy::too_many_arguments)]
 pub fn import_viewing_wallet(
     name: String,
     sapling_viewing_key: Option<String>,
     orchard_viewing_key: Option<String>,
     birthday: u32,
+    network_type: Option<String>,
+    endpoint: Option<String>,
+    overwinter_height_opt: Option<u32>,
+    sapling_height_opt: Option<u32>,
+    orchard_height_opt: Option<u32>,
 ) -> Result<WalletId> {
-    provisioning::import_viewing_wallet(name, sapling_viewing_key, orchard_viewing_key, birthday)
+    provisioning::import_viewing_wallet(
+        name,
+        sapling_viewing_key,
+        orchard_viewing_key,
+        birthday,
+        network_type,
+        endpoint,
+        overwinter_height_opt,
+        sapling_height_opt,
+        orchard_height_opt,
+    )
 }
 
 // ============================================================================
@@ -1470,6 +1550,10 @@ mod kdf_seed_handoff_tests {
             watch_only,
             birthday_height: 1,
             network_type: Some("mainnet".to_string()),
+            endpoint: None,
+            overwinter_height: None,
+            sapling_height: None,
+            orchard_height: None,
         }
     }
 
@@ -3365,7 +3449,19 @@ pub fn convert_mnemonic_language(
 
 /// Get network info
 pub fn get_network_info() -> Result<NetworkInfo> {
-    let net = pirate_params::Network::mainnet();
+    let net = if let Some(id) = ACTIVE_WALLET.read().as_ref() {
+        if let Ok(meta) = get_wallet_meta(id) {
+            match meta.network_type.as_deref() {
+                Some("testnet") => pirate_params::Network::testnet(),
+                Some("regtest") => pirate_params::Network::regtest(),
+                _ => pirate_params::Network::mainnet(),
+            }
+        } else {
+            pirate_params::Network::mainnet()
+        }
+    } else {
+        pirate_params::Network::mainnet()
+    };
 
     Ok(NetworkInfo {
         name: net.name.to_string(),
@@ -3618,7 +3714,17 @@ pub fn import_sapling_viewing_key_as_watch_only(
         .validate_sapling_viewing_key_import(&request)
         .map_err(|e| anyhow!("Invalid viewing key import: {}", e))?;
 
-    let wallet_id = import_viewing_wallet(name, Some(sapling_viewing_key), None, birthday_height)?;
+    let wallet_id = import_viewing_wallet(
+        name,
+        Some(sapling_viewing_key),
+        None,
+        birthday_height,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )?;
     tracing::info!("Watch-only wallet created: {}", wallet_id);
     Ok(wallet_id)
 }

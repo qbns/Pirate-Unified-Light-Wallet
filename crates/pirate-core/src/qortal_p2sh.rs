@@ -3,10 +3,10 @@
 use crate::fees::{apply_dust_policy_add_to_fee, CHANGE_DUST_THRESHOLD};
 use crate::keys::{ExtendedSpendingKey, OrchardExtendedSpendingKey, PaymentAddress};
 use crate::memo::Memo;
+use crate::network::PirateNetwork;
 use crate::params::sapling_prover;
 use crate::selection::{NoteType, SelectableNote};
 use crate::shielded_builder::SelectedSpendNoteRef;
-use crate::transaction::PirateNetwork;
 use crate::{Error, Result};
 use orchard::builder::{Builder as OrchardBuilder, BundleType as OrchardBundleType};
 use orchard::keys::FullViewingKey as OrchardFullViewingKey;
@@ -366,7 +366,7 @@ pub fn build_qortal_p2sh_funding_transaction(
         .any(|recipient| matches!(recipient, QortalRecipient::Orchard { .. }));
     let use_orchard_change = has_orchard_spends || has_orchard_outputs;
     let use_sapling_internal_change =
-        crate::sapling_internal_change_active(plan.network_type, u64::from(plan.target_height));
+        crate::sapling_internal_change_active(network.network(), u64::from(plan.target_height));
 
     let sapling_anchor = if has_sapling_spends {
         selected_sapling_anchor(&selection.notes)?.ok_or_else(|| {

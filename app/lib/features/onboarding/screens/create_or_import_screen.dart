@@ -8,6 +8,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../../design/deep_space_theme.dart';
 import '../../../ui/molecules/p_card.dart';
+import '../../../ui/atoms/p_input.dart';
 import '../../../ui/organisms/p_app_bar.dart';
 import '../../../ui/organisms/p_scaffold.dart';
 import '../../../core/ffi/ffi_bridge.dart';
@@ -15,6 +16,7 @@ import '../../../core/providers/wallet_providers.dart';
 import '../onboarding_flow.dart';
 import '../widgets/onboarding_progress_indicator.dart';
 import '../../../core/i18n/arb_text_localizer.dart';
+import '../../settings/providers/developer_mode_provider.dart';
 
 /// Create or Import screen
 class CreateOrImportScreen extends ConsumerStatefulWidget {
@@ -26,6 +28,11 @@ class CreateOrImportScreen extends ConsumerStatefulWidget {
 }
 
 class _CreateOrImportScreenState extends ConsumerState<CreateOrImportScreen> {
+  final _endpointController = TextEditingController();
+  final _overwinterController = TextEditingController();
+  final _saplingController = TextEditingController();
+  final _orchardController = TextEditingController();
+
   @override
   void initState() {
     super.initState();
@@ -33,7 +40,150 @@ class _CreateOrImportScreenState extends ConsumerState<CreateOrImportScreen> {
       ref
           .read(onboardingControllerProvider.notifier)
           .reset(startAt: OnboardingStep.createOrImport);
+
+      final state = ref.read(onboardingControllerProvider);
+      _endpointController.text = state.customEndpoint ?? '';
+      _updateHeightControllers(state);
     });
+  }
+
+  void _updateHeightControllers(OnboardingState state) {
+    if (state.network == PirateNetwork.regtest) {
+      _overwinterController.text = (state.overwinterHeight ?? 1).toString();
+      _saplingController.text = (state.saplingHeight ?? 1).toString();
+      // Pirate Chain is Sapling-only; a standard regtest node activates only
+      // Overwinter + Sapling. Leave Orchard empty (disabled) by default so the
+      // wallet builds v4 Sapling transactions the node accepts. Users running
+      // an NU5-enabled regtest node can enter an Orchard activation height.
+      _orchardController.text = state.orchardHeight?.toString() ?? '';
+    } else if (state.network == PirateNetwork.testnet) {
+      _overwinterController.text = (state.overwinterHeight ?? 207500)
+          .toString();
+      _saplingController.text = (state.saplingHeight ?? 280000).toString();
+      _orchardController.text = (state.orchardHeight ?? 61).toString();
+    } else {
+      _overwinterController.text = '';
+      _saplingController.text = '';
+      _orchardController.text = '';
+    }
+  }
+
+  void _saveHeights() {
+    final overwinter = int.tryParse(_overwinterController.text);
+    final sapling = int.tryParse(_saplingController.text);
+    final orchard = int.tryParse(_orchardController.text);
+
+    ref
+        .read(onboardingControllerProvider.notifier)
+        .setActivationHeights(
+          overwinter: overwinter,
+          sapling: sapling,
+          orchard: orchard,
+        );
+  }
+
+  /// Validates the developer-mode network configuration (custom endpoint and
+  /// activation-height overrides) before a wallet is created or imported.
+  /// Returns a human-readable error message, or null when the configuration is
+  /// valid or not applicable (mainnet / developer mode off).
+  String? _validateAdvancedConfig() {
+    final state = ref.read(onboardingControllerProvider);
+    if (!ref.read(developerModeProvider) ||
+        state.network == PirateNetwork.mainnet) {
+      return null;
+    }
+    return _validateEndpoint(_endpointController.text) ?? _validateHeights();
+  }
+
+  /// Mirrors the parsing rules enforced by the Rust wallet service
+  /// (`normalize_endpoint_url`): an optional http(s):// scheme, an optional
+  /// trailing slash, then `host` or `host:port` with a 1-65535 port. An empty
+  /// endpoint is allowed and falls back to the per-network default.
+  String? _validateEndpoint(String raw) {
+    var value = raw.trim();
+    if (value.isEmpty) return null;
+    if (value.startsWith('https://')) {
+      value = value.substring(8);
+    } else if (value.startsWith('http://')) {
+      value = value.substring(7);
+    }
+    if (value.endsWith('/')) {
+      value = value.substring(0, value.length - 1);
+    }
+    final parts = value.split(':');
+    if (parts.length > 2 || parts[0].isEmpty) {
+      return 'Endpoint must be in host or host:port format (e.g. 127.0.0.1:9067).'
+          .tr;
+    }
+    if (parts.length == 2) {
+      final port = int.tryParse(parts[1]);
+      if (port == null || port < 1 || port > 65535) {
+        return 'Endpoint port must be a number between 1 and 65535.'.tr;
+      }
+    }
+    return null;
+  }
+
+  /// Validates the optional activation-height overrides: each entered value
+  /// must be a positive integer and the heights must be monotonically ordered
+  /// (Overwinter <= Sapling <= Orchard) so the wallet builds transactions the
+  /// node will accept.
+  String? _validateHeights() {
+    int? overwinter;
+    int? sapling;
+    int? orchard;
+    for (final entry in <String, TextEditingController>{
+      'Overwinter': _overwinterController,
+      'Sapling': _saplingController,
+      'Orchard': _orchardController,
+    }.entries) {
+      final text = entry.value.text.trim();
+      if (text.isEmpty) continue;
+      final value = int.tryParse(text);
+      if (value == null || value < 1) {
+        return '{field} height must be a positive integer.'
+            .trArgs({'field': entry.key});
+      }
+      switch (entry.key) {
+        case 'Overwinter':
+          overwinter = value;
+        case 'Sapling':
+          sapling = value;
+        case 'Orchard':
+          orchard = value;
+      }
+    }
+
+    if (overwinter != null && sapling != null && sapling < overwinter) {
+      return 'Sapling height must be greater than or equal to Overwinter height.'
+          .tr;
+    }
+    if (sapling != null && orchard != null && orchard < sapling) {
+      return 'Orchard height must be greater than or equal to Sapling height.'
+          .tr;
+    }
+    if (overwinter != null && orchard != null && orchard < overwinter) {
+      return 'Orchard height must be greater than or equal to Overwinter height.'
+          .tr;
+    }
+    return null;
+  }
+
+  /// Shows [message] and returns false so callers can abort navigation.
+  bool _reportConfigError(String message) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+    return false;
+  }
+
+  @override
+  void dispose() {
+    _endpointController.dispose();
+    _overwinterController.dispose();
+    _saplingController.dispose();
+    _orchardController.dispose();
+    super.dispose();
   }
 
   @override
@@ -76,10 +226,108 @@ class _CreateOrImportScreenState extends ConsumerState<CreateOrImportScreen> {
                   color: AppColors.textSecondary,
                 ),
               ),
+              if (ref.watch(developerModeProvider)) ...[
+                const SizedBox(height: AppSpacing.xxl),
+                Row(
+                  children: [
+                    Text(
+                      'Network:'.tr,
+                      style: AppTypography.bodyBold.copyWith(
+                        color: AppColors.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(width: AppSpacing.md),
+                    ...PirateNetwork.values.map((n) {
+                      final isSelected = onboardingState.network == n;
+                      return Padding(
+                        padding: const EdgeInsets.only(right: AppSpacing.sm),
+                        child: ChoiceChip(
+                          label: Text(n.name.toUpperCase()),
+                          selected: isSelected,
+                          onSelected: (selected) {
+                            if (selected) {
+                              ref
+                                  .read(onboardingControllerProvider.notifier)
+                                  .setNetwork(n);
+                              _updateHeightControllers(
+                                ref.read(onboardingControllerProvider),
+                              );
+                            }
+                          },
+                          selectedColor: AppColors.accentPrimary.withValues(
+                            alpha: 0.2,
+                          ),
+                          labelStyle: TextStyle(
+                            color: isSelected
+                                ? AppColors.accentPrimary
+                                : AppColors.textSecondary,
+                            fontWeight: isSelected
+                                ? FontWeight.bold
+                                : FontWeight.normal,
+                          ),
+                        ),
+                      );
+                    }),
+                  ],
+                ),
+                if (onboardingState.network != PirateNetwork.mainnet) ...[
+                  const SizedBox(height: AppSpacing.lg),
+                  PInput(
+                    controller: _endpointController,
+                    label: 'Lightwalletd Endpoint'.tr,
+                    hint: onboardingState.network == PirateNetwork.regtest
+                        ? '127.0.0.1:9067'
+                        : '127.0.0.1:8067',
+                    onChanged: (value) {
+                      ref
+                          .read(onboardingControllerProvider.notifier)
+                          .setCustomEndpoint(value.trim());
+                    },
+                    prefixIcon: const Icon(Icons.dns_outlined),
+                  ),
+                  const SizedBox(height: AppSpacing.md),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: PInput(
+                          label: 'Overwinter Height'.tr,
+                          hint: '207500',
+                          controller: _overwinterController,
+                          keyboardType: TextInputType.number,
+                          onChanged: (_) => _saveHeights(),
+                        ),
+                      ),
+                      const SizedBox(width: AppSpacing.md),
+                      Expanded(
+                        child: PInput(
+                          label: 'Sapling Height'.tr,
+                          hint: '280000',
+                          controller: _saplingController,
+                          keyboardType: TextInputType.number,
+                          onChanged: (_) => _saveHeights(),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: AppSpacing.md),
+                  PInput(
+                    label: 'Orchard Height'.tr,
+                    hint: '61',
+                    controller: _orchardController,
+                    keyboardType: TextInputType.number,
+                    onChanged: (_) => _saveHeights(),
+                  ),
+                ],
+              ],
               const SizedBox(height: AppSpacing.xxl),
               PCard(
                 child: InkWell(
                   onTap: () async {
+                    final configError = _validateAdvancedConfig();
+                    if (configError != null) {
+                      _reportConfigError(configError);
+                      return;
+                    }
                     ref.read(onboardingControllerProvider.notifier)
                       ..reset(startAt: OnboardingStep.createOrImport)
                       ..setMode(OnboardingMode.create)
@@ -164,6 +412,11 @@ class _CreateOrImportScreenState extends ConsumerState<CreateOrImportScreen> {
               PCard(
                 child: InkWell(
                   onTap: () async {
+                    final configError = _validateAdvancedConfig();
+                    if (configError != null) {
+                      _reportConfigError(configError);
+                      return;
+                    }
                     ref.read(onboardingControllerProvider.notifier)
                       ..reset(startAt: OnboardingStep.createOrImport)
                       ..setMode(OnboardingMode.import)
@@ -243,6 +496,11 @@ class _CreateOrImportScreenState extends ConsumerState<CreateOrImportScreen> {
               PCard(
                 child: InkWell(
                   onTap: () async {
+                    final configError = _validateAdvancedConfig();
+                    if (configError != null) {
+                      _reportConfigError(configError);
+                      return;
+                    }
                     ref.read(onboardingControllerProvider.notifier)
                       ..reset(startAt: OnboardingStep.createOrImport)
                       ..setMode(OnboardingMode.watchOnly);

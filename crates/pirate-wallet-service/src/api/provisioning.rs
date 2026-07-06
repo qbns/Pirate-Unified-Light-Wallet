@@ -2,12 +2,26 @@ use super::tunnel::tunnel_transport_config;
 use super::*;
 use pirate_core::mnemonic::{canonicalize_mnemonic, generate_mnemonic, MnemonicLanguage};
 
-pub(super) fn resolve_wallet_birthday_height(birthday_opt: Option<u32>) -> u32 {
+pub(super) fn resolve_wallet_birthday_height(
+    birthday_opt: Option<u32>,
+    network_type: Option<&str>,
+    endpoint_opt: Option<String>,
+) -> u32 {
     if let Some(birthday) = birthday_opt {
         return birthday;
     }
 
-    let endpoint = LightdEndpoint::default();
+    let mut endpoint = LightdEndpoint::for_network(network_type);
+    if let Some(endpoint_url) = endpoint_opt {
+        if let Ok(ep) = endpoint::endpoint_from_url(
+            &endpoint_url,
+            endpoint::DEFAULT_LIGHTD_USE_TLS,
+            None,
+            Some("Custom".to_string()),
+        ) {
+            endpoint = ep;
+        }
+    }
     let (transport, socks5_url, allow_direct_fallback) = tunnel_transport_config();
     let client_config = endpoint::build_light_client_config(
         &endpoint,
@@ -33,7 +47,13 @@ pub(super) fn resolve_wallet_birthday_height(birthday_opt: Option<u32>) -> u32 {
         }
     };
 
-    latest_height.unwrap_or_else(|| Network::mainnet().default_birthday_height)
+    let network = match network_type {
+        Some("testnet") => pirate_params::Network::testnet(),
+        Some("regtest") => pirate_params::Network::regtest(),
+        _ => pirate_params::Network::mainnet(),
+    };
+
+    latest_height.unwrap_or(network.default_birthday_height)
 }
 
 fn persist_wallet_account_secret(
@@ -72,17 +92,39 @@ fn register_wallet(meta: &WalletMeta) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn create_wallet(
     name: String,
     _entropy_len: Option<u32>,
     birthday_opt: Option<u32>,
     mnemonic_language: Option<MnemonicLanguage>,
+    network_type_opt: Option<String>,
+    endpoint_opt: Option<String>,
+    overwinter_height_opt: Option<u32>,
+    sapling_height_opt: Option<u32>,
+    orchard_height_opt: Option<u32>,
 ) -> Result<WalletId> {
     ensure_wallet_registry_loaded()?;
 
     let mnemonic_language = mnemonic_language.unwrap_or_default();
     let mnemonic = generate_mnemonic(Some(24), Some(mnemonic_language));
-    let network = pirate_params::Network::mainnet();
+
+    let network_type_str = network_type_opt.as_deref().unwrap_or("mainnet").to_string();
+    let mut network = match network_type_str.as_str() {
+        "testnet" => pirate_params::Network::testnet(),
+        "regtest" => pirate_params::Network::regtest(),
+        _ => pirate_params::Network::mainnet(),
+    };
+
+    if let Some(h) = overwinter_height_opt {
+        network.overwinter_activation_height = h;
+    }
+    if let Some(h) = sapling_height_opt {
+        network.sapling_activation_height = h;
+    }
+    if let Some(h) = orchard_height_opt {
+        network.orchard_activation_height = Some(h);
+    }
     let extsk = ExtendedSpendingKey::from_mnemonic_with_account_and_language(
         &mnemonic,
         network.network_type,
@@ -101,7 +143,11 @@ pub(super) fn create_wallet(
     let account = 0;
     let orchard_extsk = orchard_master.derive_account(coin_type, account)?;
 
-    let birthday_height = resolve_wallet_birthday_height(birthday_opt);
+    let birthday_height = resolve_wallet_birthday_height(
+        birthday_opt,
+        network_type_opt.as_deref(),
+        endpoint_opt.clone(),
+    );
 
     let name_for_account = name.clone();
     let wallet_id = uuid::Uuid::new_v4().to_string();
@@ -111,10 +157,29 @@ pub(super) fn create_wallet(
         created_at: chrono::Utc::now().timestamp(),
         watch_only: false,
         birthday_height,
-        network_type: Some("mainnet".to_string()),
+        network_type: Some(network_type_str),
+        endpoint: endpoint_opt.clone(),
+        overwinter_height: overwinter_height_opt,
+        sapling_height: sapling_height_opt,
+        orchard_height: orchard_height_opt,
     };
 
     register_wallet(&meta)?;
+
+    if let Some(endpoint_url) = endpoint_opt {
+        let registry_db = open_wallet_registry()?;
+        let endpoint_key = format!("lightd_endpoint_{}", wallet_id);
+        set_registry_setting(&registry_db, &endpoint_key, Some(&endpoint_url))?;
+
+        if let Ok(endpoint) = endpoint::endpoint_from_url(
+            &endpoint_url,
+            endpoint::DEFAULT_LIGHTD_USE_TLS,
+            None,
+            Some("Custom".to_string()),
+        ) {
+            endpoint::cache_lightd_endpoint(wallet_id.clone(), endpoint);
+        }
+    }
 
     let dfvk_bytes = extsk.to_extended_fvk().to_bytes();
     let secret = WalletSecret {
@@ -139,16 +204,38 @@ pub(super) fn create_wallet(
     Ok(wallet_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn restore_wallet(
     name: String,
     mnemonic: String,
     birthday_opt: Option<u32>,
     mnemonic_language: Option<MnemonicLanguage>,
+    network_type_opt: Option<String>,
+    endpoint_opt: Option<String>,
+    overwinter_height_opt: Option<u32>,
+    sapling_height_opt: Option<u32>,
+    orchard_height_opt: Option<u32>,
 ) -> Result<WalletId> {
     ensure_wallet_registry_loaded()?;
 
     let (mnemonic, mnemonic_language) = canonicalize_mnemonic(&mnemonic, mnemonic_language)?;
-    let network = pirate_params::Network::mainnet();
+
+    let network_type_str = network_type_opt.as_deref().unwrap_or("mainnet").to_string();
+    let mut network = match network_type_str.as_str() {
+        "testnet" => pirate_params::Network::testnet(),
+        "regtest" => pirate_params::Network::regtest(),
+        _ => pirate_params::Network::mainnet(),
+    };
+
+    if let Some(h) = overwinter_height_opt {
+        network.overwinter_activation_height = h;
+    }
+    if let Some(h) = sapling_height_opt {
+        network.sapling_activation_height = h;
+    }
+    if let Some(h) = orchard_height_opt {
+        network.orchard_activation_height = Some(h);
+    }
     let extsk = ExtendedSpendingKey::from_mnemonic_with_account_and_language(
         &mnemonic,
         network.network_type,
@@ -167,8 +254,7 @@ pub(super) fn restore_wallet(
     let account = 0;
     let orchard_extsk = orchard_master.derive_account(coin_type, account)?;
 
-    let birthday_height =
-        birthday_opt.unwrap_or_else(|| pirate_params::Network::mainnet().default_birthday_height);
+    let birthday_height = birthday_opt.unwrap_or(network.default_birthday_height);
 
     let name_for_account = name.clone();
     let wallet_id = uuid::Uuid::new_v4().to_string();
@@ -178,10 +264,29 @@ pub(super) fn restore_wallet(
         created_at: chrono::Utc::now().timestamp(),
         watch_only: false,
         birthday_height,
-        network_type: Some("mainnet".to_string()),
+        network_type: Some(network_type_str),
+        endpoint: endpoint_opt.clone(),
+        overwinter_height: overwinter_height_opt,
+        sapling_height: sapling_height_opt,
+        orchard_height: orchard_height_opt,
     };
 
     register_wallet(&meta)?;
+
+    if let Some(endpoint_url) = endpoint_opt {
+        let registry_db = open_wallet_registry()?;
+        let endpoint_key = format!("lightd_endpoint_{}", wallet_id);
+        set_registry_setting(&registry_db, &endpoint_key, Some(&endpoint_url))?;
+
+        if let Ok(endpoint) = endpoint::endpoint_from_url(
+            &endpoint_url,
+            endpoint::DEFAULT_LIGHTD_USE_TLS,
+            None,
+            Some("Custom".to_string()),
+        ) {
+            endpoint::cache_lightd_endpoint(wallet_id.clone(), endpoint);
+        }
+    }
 
     let dfvk_bytes = extsk.to_extended_fvk().to_bytes();
     let secret = WalletSecret {
@@ -203,11 +308,17 @@ pub(super) fn restore_wallet(
     Ok(wallet_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn import_viewing_wallet(
     name: String,
     sapling_viewing_key: Option<String>,
     orchard_viewing_key: Option<String>,
     birthday: u32,
+    network_type_opt: Option<String>,
+    endpoint_opt: Option<String>,
+    overwinter_height_opt: Option<u32>,
+    sapling_height_opt: Option<u32>,
+    orchard_height_opt: Option<u32>,
 ) -> Result<WalletId> {
     ensure_wallet_registry_loaded()?;
     let _wallet = Wallet::from_viewing_keys(
@@ -215,6 +326,7 @@ pub(super) fn import_viewing_wallet(
         orchard_viewing_key.as_deref(),
     )?;
 
+    let network_type_str = network_type_opt.as_deref().unwrap_or("mainnet").to_string();
     let wallet_id = uuid::Uuid::new_v4().to_string();
     let meta = WalletMeta {
         id: wallet_id.clone(),
@@ -222,13 +334,32 @@ pub(super) fn import_viewing_wallet(
         created_at: chrono::Utc::now().timestamp(),
         watch_only: true,
         birthday_height: birthday,
-        network_type: Some("mainnet".to_string()),
+        network_type: Some(network_type_str),
+        endpoint: endpoint_opt.clone(),
+        overwinter_height: overwinter_height_opt,
+        sapling_height: sapling_height_opt,
+        orchard_height: orchard_height_opt,
     };
 
     let account_name = meta.name.clone();
     let account_created_at = meta.created_at;
 
     register_wallet(&meta)?;
+
+    if let Some(endpoint_url) = endpoint_opt {
+        let registry_db = open_wallet_registry()?;
+        let endpoint_key = format!("lightd_endpoint_{}", wallet_id);
+        set_registry_setting(&registry_db, &endpoint_key, Some(&endpoint_url))?;
+
+        if let Ok(endpoint) = endpoint::endpoint_from_url(
+            &endpoint_url,
+            endpoint::DEFAULT_LIGHTD_USE_TLS,
+            None,
+            Some("Custom".to_string()),
+        ) {
+            endpoint::cache_lightd_endpoint(wallet_id.clone(), endpoint);
+        }
+    }
 
     let (_db, repo) = open_wallet_db_for(&wallet_id)?;
 

@@ -216,6 +216,11 @@ class FfiBridge {
     int entropyLen = 256,
     int? birthday,
     MnemonicLanguage? mnemonicLanguage,
+    String? networkType,
+    String? endpoint,
+    int? overwinterHeight,
+    int? saplingHeight,
+    int? orchardHeight,
   }) async {
     if (kUseFrbBindings) {
       final walletId = await api.createWallet(
@@ -223,6 +228,11 @@ class FfiBridge {
         entropyLen: entropyLen,
         birthdayOpt: birthday,
         mnemonicLanguage: mnemonicLanguage,
+        networkType: networkType,
+        endpoint: endpoint,
+        overwinterHeight: overwinterHeight,
+        saplingHeight: saplingHeight,
+        orchardHeight: orchardHeight,
       );
       _activeWalletId = walletId;
       // Auto-start compact sync after wallet creation
@@ -246,6 +256,11 @@ class FfiBridge {
     required String mnemonic,
     int? birthday,
     MnemonicLanguage? mnemonicLanguage,
+    String? networkType,
+    String? endpoint,
+    int? overwinterHeight,
+    int? saplingHeight,
+    int? orchardHeight,
   }) async {
     if (kUseFrbBindings) {
       final walletId = await api.restoreWallet(
@@ -253,6 +268,11 @@ class FfiBridge {
         mnemonic: mnemonic,
         birthdayOpt: birthday,
         mnemonicLanguage: mnemonicLanguage,
+        networkType: networkType,
+        endpoint: endpoint,
+        overwinterHeight: overwinterHeight,
+        saplingHeight: saplingHeight,
+        orchardHeight: orchardHeight,
       );
       _activeWalletId = walletId;
       // Auto-start compact sync after restore
@@ -593,6 +613,11 @@ class FfiBridge {
     String? saplingViewingKey,
     String? orchardViewingKey,
     required int birthday,
+    String? networkType,
+    String? endpoint,
+    int? overwinterHeight,
+    int? saplingHeight,
+    int? orchardHeight,
   }) async {
     if (saplingViewingKey == null && orchardViewingKey == null) {
       throw ArgumentError('Provide a Sapling or Orchard viewing key.'.tr);
@@ -603,6 +628,11 @@ class FfiBridge {
         saplingViewingKey: saplingViewingKey,
         orchardViewingKey: orchardViewingKey,
         birthday: birthday,
+        networkType: networkType,
+        endpoint: endpoint,
+        overwinterHeight: overwinterHeight,
+        saplingHeight: saplingHeight,
+        orchardHeight: orchardHeight,
       );
       _activeWalletId = walletId;
       // Auto-start compact sync from birthday
@@ -965,6 +995,8 @@ class FfiBridge {
   static const bool defaultUseTls = false;
   static const String defaultLightdTlsPin = '';
   static const String defaultLightdUrl = 'http://64.23.167.130:9067';
+  static const String defaultTestnetLightdUrl = 'http://64.23.167.130:8067';
+  static const String defaultRegtestLightdUrl = 'http://127.0.0.1:9067';
 
   static Future<void> setLightdEndpoint({
     required WalletId walletId,

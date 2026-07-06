@@ -29,8 +29,8 @@ use pirate_core::keys::{
     OrchardExtendedFullViewingKey, OrchardExtendedSpendingKey, OrchardPaymentAddress,
     PaymentAddress,
 };
-use pirate_core::transaction::PirateNetwork;
 use pirate_core::wallet::Wallet;
+use pirate_core::PirateNetwork;
 use pirate_params::{Network, NetworkType};
 use pirate_storage_sqlite::{
     address_book::ColorTag as DbColorTag,
@@ -72,7 +72,6 @@ pub(crate) mod encrypted_db;
 pub(crate) mod endpoint;
 pub(crate) mod key_management;
 pub(crate) mod panic_duress;
-pub(crate) mod provisioning;
 pub(crate) mod seed_export;
 pub(crate) mod sync_control;
 pub(crate) mod tunnel;
@@ -552,17 +551,34 @@ fn log_orchard_address_samples(_wallet_id: &WalletId) {
 ///
 /// Always generates a 24-word mnemonic seed phrase for new wallets.
 /// For restoring wallets with 12 or 18 word seeds, use `restore_wallet()`.
+#[allow(clippy::too_many_arguments)]
 pub fn create_wallet(
     name: String,
     _entropy_len: Option<u32>, // Deprecated: always generates 24-word seed
     birthday_opt: Option<u32>,
     mnemonic_language: Option<MnemonicLanguage>,
+    network_type: Option<String>,
+    endpoint: Option<String>,
+    overwinter_height: Option<u32>,
+    sapling_height: Option<u32>,
+    orchard_height: Option<u32>,
 ) -> Result<WalletId> {
     let mnemonic_language = match mnemonic_language {
         Some(value) => Some(convert_into_service(value)?),
         None => None,
     };
-    service::create_wallet(name, _entropy_len, birthday_opt, mnemonic_language)
+
+    service::create_wallet(
+        name,
+        _entropy_len,
+        birthday_opt,
+        mnemonic_language,
+        network_type,
+        endpoint,
+        overwinter_height,
+        sapling_height,
+        orchard_height,
+    )
 }
 
 /// Restore wallet from mnemonic
@@ -570,17 +586,34 @@ pub fn create_wallet(
 /// Supports restoring wallets with 12, 18, or 24 word mnemonic seeds
 /// (for backward compatibility with old wallets that used 12 or 18 word seeds).
 /// New wallets created with `create_wallet()` always use 24-word seeds.
+#[allow(clippy::too_many_arguments)]
 pub fn restore_wallet(
     name: String,
     mnemonic: String,
     birthday_opt: Option<u32>,
     mnemonic_language: Option<MnemonicLanguage>,
+    network_type: Option<String>,
+    endpoint: Option<String>,
+    overwinter_height: Option<u32>,
+    sapling_height: Option<u32>,
+    orchard_height: Option<u32>,
 ) -> Result<WalletId> {
     let mnemonic_language = match mnemonic_language {
         Some(value) => Some(convert_into_service(value)?),
         None => None,
     };
-    service::restore_wallet(name, mnemonic, birthday_opt, mnemonic_language)
+
+    service::restore_wallet(
+        name,
+        mnemonic,
+        birthday_opt,
+        mnemonic_language,
+        network_type,
+        endpoint,
+        overwinter_height,
+        sapling_height,
+        orchard_height,
+    )
 }
 
 /// Check if wallet registry database file exists (without opening it)
@@ -1111,13 +1144,29 @@ pub fn export_orchard_viewing_key(wallet_id: WalletId) -> Result<String> {
 ///
 /// Supports Sapling viewing keys (zxviews...) and Orchard extended viewing keys (bech32).
 /// If both are provided, creates a watch-only wallet that can view both Sapling and Orchard transactions.
+#[allow(clippy::too_many_arguments)]
 pub fn import_viewing_wallet(
     name: String,
     sapling_viewing_key: Option<String>,
     orchard_viewing_key: Option<String>,
     birthday: u32,
+    network_type: Option<String>,
+    endpoint: Option<String>,
+    overwinter_height: Option<u32>,
+    sapling_height: Option<u32>,
+    orchard_height: Option<u32>,
 ) -> Result<WalletId> {
-    service::import_viewing_wallet(name, sapling_viewing_key, orchard_viewing_key, birthday)
+    service::import_viewing_wallet(
+        name,
+        sapling_viewing_key,
+        orchard_viewing_key,
+        birthday,
+        network_type,
+        endpoint,
+        overwinter_height,
+        sapling_height,
+        orchard_height,
+    )
 }
 
 // ============================================================================

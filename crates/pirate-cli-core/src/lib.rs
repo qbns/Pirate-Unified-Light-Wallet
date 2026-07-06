@@ -512,6 +512,11 @@ async fn execute_command(service: &WalletService, command: Command) -> Result<Va
                         name,
                         birthday_opt: birthday,
                         mnemonic_language: mnemonic_language.map(Into::into),
+                        network_type_opt: None,
+                        endpoint_opt: None,
+                        overwinter_height_opt: None,
+                        sapling_height_opt: None,
+                        orchard_height_opt: None,
                     })
                     .await
             }
@@ -527,6 +532,11 @@ async fn execute_command(service: &WalletService, command: Command) -> Result<Va
                         mnemonic,
                         birthday_opt: birthday,
                         mnemonic_language: mnemonic_language.map(Into::into),
+                        network_type_opt: None,
+                        endpoint_opt: None,
+                        overwinter_height_opt: None,
+                        sapling_height_opt: None,
+                        orchard_height_opt: None,
                     })
                     .await
             }
@@ -542,6 +552,11 @@ async fn execute_command(service: &WalletService, command: Command) -> Result<Va
                         sapling_viewing_key,
                         orchard_viewing_key,
                         birthday,
+                        network_type_opt: None,
+                        endpoint_opt: None,
+                        overwinter_height_opt: None,
+                        sapling_height_opt: None,
+                        orchard_height_opt: None,
                     })
                     .await
             }
@@ -984,8 +999,17 @@ async fn legacy_import(
     if SaplingExtendedFullViewingKey::from_xfvk_bech32_any(&key).is_ok() {
         let name =
             name.ok_or_else(|| anyhow!("--name is required when importing a viewing key"))?;
-        let wallet_id =
-            pirate_wallet_service::import_viewing_wallet(name, Some(key), None, birthday)?;
+        let wallet_id = pirate_wallet_service::import_viewing_wallet(
+            name,
+            Some(key),
+            None,
+            birthday,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
         if !no_rescan {
             service
                 .execute(WalletServiceRequest::StartSync {
@@ -1000,8 +1024,17 @@ async fn legacy_import(
     if OrchardExtendedFullViewingKey::from_bech32_any(&key).is_ok() {
         let name =
             name.ok_or_else(|| anyhow!("--name is required when importing a viewing key"))?;
-        let wallet_id =
-            pirate_wallet_service::import_viewing_wallet(name, None, Some(key), birthday)?;
+        let wallet_id = pirate_wallet_service::import_viewing_wallet(
+            name,
+            None,
+            Some(key),
+            birthday,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
         if !no_rescan {
             service
                 .execute(WalletServiceRequest::StartSync {

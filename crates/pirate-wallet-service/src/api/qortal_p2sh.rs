@@ -106,7 +106,7 @@ fn validate_qortal_funding_input_address(network_type: NetworkType, input: &str)
         return Ok(());
     }
 
-    let params = pirate_core::transaction::PirateNetwork::new(network_type);
+    let params = pirate_core::network::PirateNetwork::new(network_type);
     match RecipientAddress::decode(&params, input) {
         Some(RecipientAddress::Sapling(_)) => Ok(()),
         Some(RecipientAddress::Transparent(_))
@@ -123,7 +123,7 @@ fn validate_qortal_redeem_input_address(
     input: &str,
 ) -> Result<TransparentAddress> {
     ensure_non_empty("input", input)?;
-    let params = pirate_core::transaction::PirateNetwork::new(network_type);
+    let params = pirate_core::network::PirateNetwork::new(network_type);
     if let Some(input_address) = RecipientAddress::decode(&params, input) {
         return match input_address {
             RecipientAddress::Transparent(address @ TransparentAddress::ScriptHash(_)) => {
@@ -229,7 +229,7 @@ fn parse_qortal_recipient(
         return Err(anyhow!("output #{} has zero amount", output_index));
     }
 
-    let params = pirate_core::transaction::PirateNetwork::new(network_type);
+    let params = pirate_core::PirateNetwork::new(network_type);
     let memo = output
         .memo
         .as_ref()
@@ -325,7 +325,9 @@ pub async fn qortal_send_p2sh(
     wallet_id: WalletId,
     request: QortalP2shSendRequest,
 ) -> Result<String> {
-    let network_type = active_network_type(&wallet_id)?;
+    let wallet_meta = get_wallet_meta(&wallet_id)?;
+    let network = wallet_meta.to_network();
+    let network_type = network.network_type;
     let script_pubkey = validate_send_request(network_type, &request)?;
 
     let (_db, repo) = open_wallet_db_for(&wallet_id)?;
@@ -436,7 +438,7 @@ pub async fn qortal_send_p2sh(
     let target_height = u32::try_from(spendability.target_height)
         .map_err(|_| anyhow!("Target height exceeds u32"))?;
     let use_sapling_internal_change = !use_orchard_change
-        && pirate_core::sapling_internal_change_active(network_type, u64::from(target_height));
+        && pirate_core::sapling_internal_change_active(&network, u64::from(target_height));
 
     let change_index =
         resolve_fixed_internal_change_index(&repo, secret.account_id, source_key_id)?;
@@ -587,7 +589,7 @@ mod tests {
     use crate::api::NetworkType;
     use crate::models::Output;
     use pirate_core::keys::OrchardExtendedSpendingKey;
-    use pirate_core::transaction::PirateNetwork;
+    use pirate_core::network::PirateNetwork;
     use zcash_keys::address::Address as RecipientAddress;
     use zcash_transparent::address::TransparentAddress;
 

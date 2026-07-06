@@ -2,6 +2,7 @@
 library;
 
 import '../i18n/arb_text_localizer.dart';
+import '../network/network_address_rules.dart';
 
 /// Transaction error types
 enum TransactionErrorType {
@@ -104,8 +105,9 @@ class TransactionErrorMapper {
   static const int maxFee = 1000000;
 
   /// Map FFI error string to TransactionError
-  static TransactionError mapError(dynamic error) {
+  static TransactionError mapError(dynamic error, [String? networkType]) {
     final errorStr = error.toString().toLowerCase();
+    final rules = NetworkAddressRules.forNetworkType(networkType);
 
     // Deterministic spendability state errors from Rust
     if (errorStr.contains('err_witness_repair_queued') ||
@@ -136,7 +138,8 @@ class TransactionErrorMapper {
         type: TransactionErrorType.invalidAddress,
         message: 'Invalid recipient address'.tr,
         suggestion:
-            'Please enter a valid Pirate Chain address starting with "zs1".'.tr,
+            'Please enter a valid Pirate Chain address starting with {prefixes}.'
+                .trArgs({'prefixes': rules.expectedPrefixes}),
       );
     }
 
@@ -230,13 +233,58 @@ class TransactionErrorMapper {
       );
     }
 
-    // Network/broadcast errors
-    if (errorStr.contains('network') ||
-        errorStr.contains('connection') ||
-        errorStr.contains('timeout')) {
+    // Node/server rejected the broadcast. This is distinct from a transport
+    // failure: the wallet reached the server, built and proved the transaction,
+    // but the node refused it (e.g. consensus/policy rejection, or an
+    // unsupported transaction version such as broadcasting an NU5/v5 tx to a
+    // Sapling-only regtest node). Surface the real reason instead of a generic
+    // "network" message so the cause is diagnosable.
+    if (errorStr.contains('bad-txns') ||
+        errorStr.contains('broadcast error') ||
+        (errorStr.contains('broadcast failed') && errorStr.contains('(code'))) {
+      return TransactionError(
+        type: TransactionErrorType.txRejected,
+        message: 'Transaction rejected by the node'.tr,
+        technicalDetails: error.toString(),
+        suggestion:
+            'The node rejected the transaction. On regtest this often means the '
+                    'wallet built a transaction the node does not accept (for example a '
+                    'NU5/Orchard transaction sent to a Sapling-only node). Verify the '
+                    'network upgrade activation heights match your node, or use a '
+                    'Sapling-only configuration.'
+                .tr,
+      );
+    }
+
+    if (errorStr.contains('failed to connect') ||
+        errorStr.contains('connection refused') ||
+        errorStr.contains('connection reset')) {
+      return TransactionError(
+        type: TransactionErrorType.networkError,
+        message: 'Could not connect to wallet server'.tr,
+        technicalDetails: error.toString(),
+        suggestion:
+            'The wallet could not connect to the selected server. Please check the server address or your connection.'
+                .tr,
+      );
+    }
+
+    if (errorStr.contains('timeout')) {
+      return TransactionError(
+        type: TransactionErrorType.networkError,
+        message: 'Connection timed out'.tr,
+        technicalDetails: error.toString(),
+        suggestion:
+            'The server is taking too long to respond. Please try again later or use a different server.'
+                .tr,
+      );
+    }
+
+    if (errorStr.contains('network') || errorStr.contains('connection')) {
       return TransactionError(
         type: TransactionErrorType.networkError,
         message: 'Network connection failed'.tr,
+        technicalDetails: error.toString(),
         suggestion: 'Please check your internet connection and try again.'.tr,
       );
     }
@@ -362,7 +410,10 @@ class TransactionErrorMapper {
   }
 
   /// Validate address format
-  static TransactionError? validateAddress(String address) {
+  static TransactionError? validateAddress(
+    String address, [
+    String? networkType,
+  ]) {
     if (address.isEmpty) {
       return TransactionError(
         type: TransactionErrorType.invalidAddress,
@@ -371,21 +422,22 @@ class TransactionErrorMapper {
       );
     }
 
-    final lower = address.toLowerCase();
-    final isSapling = lower.startsWith('zs1');
-    final isOrchard = lower.startsWith('pirate1');
-    if (!isSapling && !isOrchard) {
+    final rules = NetworkAddressRules.forNetworkType(networkType);
+
+    if (!rules.hasValidPrefix(address)) {
       return TransactionError(
         type: TransactionErrorType.invalidAddress,
         message: 'Invalid address format'.tr,
-        suggestion: 'Address must start with "zs1" or "pirate1".'.tr,
+        suggestion: 'Address must start with {prefixes}.'
+            .trArgs({'prefixes': rules.expectedPrefixes}),
       );
     }
 
-    // Basic length check (Sapling ~78 chars, Orchard typically longer)
-    const minLen = 70;
-    final maxLen = isOrchard ? 120 : 90;
-    if (address.length < minLen || address.length > maxLen) {
+    // Orchard addresses are typically longer than Sapling ones.
+    if (!rules.isValidLength(
+      address.length,
+      orchard: rules.isOrchard(address),
+    )) {
       return TransactionError(
         type: TransactionErrorType.invalidAddress,
         message: 'Address has invalid length'.tr,

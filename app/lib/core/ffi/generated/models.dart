@@ -1267,6 +1267,18 @@ class WalletMeta {
   /// Network type (mainnet, testnet, regtest)
   final String? networkType;
 
+  /// Optional custom lightwalletd endpoint (host:port)
+  final String? endpoint;
+
+  /// Optional overwinter activation height override
+  final int? overwinterHeight;
+
+  /// Optional sapling activation height override
+  final int? saplingHeight;
+
+  /// Optional orchard activation height override
+  final int? orchardHeight;
+
   const WalletMeta({
     required this.id,
     required this.name,
@@ -1274,6 +1286,10 @@ class WalletMeta {
     required this.watchOnly,
     required this.birthdayHeight,
     this.networkType,
+    this.endpoint,
+    this.overwinterHeight,
+    this.saplingHeight,
+    this.orchardHeight,
   });
 
   @override
@@ -1283,7 +1299,11 @@ class WalletMeta {
       createdAt.hashCode ^
       watchOnly.hashCode ^
       birthdayHeight.hashCode ^
-      networkType.hashCode;
+      networkType.hashCode ^
+      endpoint.hashCode ^
+      overwinterHeight.hashCode ^
+      saplingHeight.hashCode ^
+      orchardHeight.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1295,5 +1315,9 @@ class WalletMeta {
           createdAt == other.createdAt &&
           watchOnly == other.watchOnly &&
           birthdayHeight == other.birthdayHeight &&
-          networkType == other.networkType;
+          networkType == other.networkType &&
+          endpoint == other.endpoint &&
+          overwinterHeight == other.overwinterHeight &&
+          saplingHeight == other.saplingHeight &&
+          orchardHeight == other.orchardHeight;
 }
