@@ -15,6 +15,19 @@ import '../../core/services/birthday_update_service.dart';
 /// Pirate network types
 enum PirateNetwork { mainnet, testnet, regtest }
 
+extension PirateNetworkBirthdayHeight on PirateNetwork {
+  int get defaultBirthdayHeight {
+    switch (this) {
+      case PirateNetwork.mainnet:
+        return 3_750_000;
+      case PirateNetwork.testnet:
+        return 61;
+      case PirateNetwork.regtest:
+        return 1;
+    }
+  }
+}
+
 /// Onboarding steps
 enum OnboardingStep {
   welcome,
@@ -75,12 +88,17 @@ class OnboardingState {
     String? passphrase,
     bool? biometricsEnabled,
     int? birthdayHeight,
+    bool clearBirthdayHeight = false,
     bool? seedBackedUp,
     PirateNetwork? network,
     String? customEndpoint,
+    bool clearCustomEndpoint = false,
     int? overwinterHeight,
+    bool clearOverwinterHeight = false,
     int? saplingHeight,
+    bool clearSaplingHeight = false,
     int? orchardHeight,
+    bool clearOrchardHeight = false,
   }) {
     return OnboardingState(
       currentStep: currentStep ?? this.currentStep,
@@ -89,13 +107,23 @@ class OnboardingState {
       mnemonicLanguage: mnemonicLanguage ?? this.mnemonicLanguage,
       passphrase: passphrase ?? this.passphrase,
       biometricsEnabled: biometricsEnabled ?? this.biometricsEnabled,
-      birthdayHeight: birthdayHeight ?? this.birthdayHeight,
+      birthdayHeight: clearBirthdayHeight
+          ? null
+          : birthdayHeight ?? this.birthdayHeight,
       seedBackedUp: seedBackedUp ?? this.seedBackedUp,
       network: network ?? this.network,
-      customEndpoint: customEndpoint ?? this.customEndpoint,
-      overwinterHeight: overwinterHeight ?? this.overwinterHeight,
-      saplingHeight: saplingHeight ?? this.saplingHeight,
-      orchardHeight: orchardHeight ?? this.orchardHeight,
+      customEndpoint: clearCustomEndpoint
+          ? null
+          : customEndpoint ?? this.customEndpoint,
+      overwinterHeight: clearOverwinterHeight
+          ? null
+          : overwinterHeight ?? this.overwinterHeight,
+      saplingHeight: clearSaplingHeight
+          ? null
+          : saplingHeight ?? this.saplingHeight,
+      orchardHeight: clearOrchardHeight
+          ? null
+          : orchardHeight ?? this.orchardHeight,
     );
   }
 
@@ -189,18 +217,34 @@ class OnboardingController extends Notifier<OnboardingState> {
   }
 
   void setNetwork(PirateNetwork network) {
-    state = state.copyWith(network: network);
+    if (network == state.network) {
+      return;
+    }
+    state = state.copyWith(
+      network: network,
+      clearBirthdayHeight: true,
+      clearCustomEndpoint: true,
+      clearOverwinterHeight: true,
+      clearSaplingHeight: true,
+      clearOrchardHeight: true,
+    );
   }
 
   void setCustomEndpoint(String? endpoint) {
-    state = state.copyWith(customEndpoint: endpoint);
+    state = state.copyWith(
+      customEndpoint: endpoint,
+      clearCustomEndpoint: endpoint == null,
+    );
   }
 
   void setActivationHeights({int? overwinter, int? sapling, int? orchard}) {
     state = state.copyWith(
       overwinterHeight: overwinter,
+      clearOverwinterHeight: overwinter == null,
       saplingHeight: sapling,
+      clearSaplingHeight: sapling == null,
       orchardHeight: orchard,
+      clearOrchardHeight: orchard == null,
     );
   }
 
@@ -347,7 +391,7 @@ class OnboardingController extends Notifier<OnboardingState> {
   Future<_BirthdayResolution> _resolveBirthdayHeight() async {
     const maxWait = Duration(seconds: 25);
     const fetchTimeout = Duration(seconds: 8);
-    final fallbackHeight = await _resolveBirthdayFallbackHeight();
+    final fallbackHeight = _resolveBirthdayFallbackHeight();
     var attempt = 0;
     final start = DateTime.now();
 
@@ -387,18 +431,8 @@ class OnboardingController extends Notifier<OnboardingState> {
     return _BirthdayResolution(height: fallbackHeight, timedOut: true);
   }
 
-  Future<int> _resolveBirthdayFallbackHeight() async {
-    if (state.network == PirateNetwork.regtest) {
-      return 1; // Default for Regtest
-    }
-    try {
-      final fallback = await FfiBridge.getDefaultBirthdayHeight().timeout(
-        const Duration(seconds: 3),
-      );
-      return fallback > 0 ? fallback : 1;
-    } catch (_) {
-      return 1;
-    }
+  int _resolveBirthdayFallbackHeight() {
+    return state.network.defaultBirthdayHeight;
   }
 }
 

@@ -245,10 +245,11 @@ class _CreateOrImportScreenState extends ConsumerState<CreateOrImportScreen> {
                           label: Text(n.name.toUpperCase()),
                           selected: isSelected,
                           onSelected: (selected) {
-                            if (selected) {
+                            if (selected && n != onboardingState.network) {
                               ref
                                   .read(onboardingControllerProvider.notifier)
                                   .setNetwork(n);
+                              _endpointController.clear();
                               _updateHeightControllers(
                                 ref.read(onboardingControllerProvider),
                               );
@@ -279,9 +280,12 @@ class _CreateOrImportScreenState extends ConsumerState<CreateOrImportScreen> {
                         ? '127.0.0.1:9067'
                         : '127.0.0.1:8067',
                     onChanged: (value) {
+                      final endpoint = value.trim();
                       ref
                           .read(onboardingControllerProvider.notifier)
-                          .setCustomEndpoint(value.trim());
+                          .setCustomEndpoint(
+                            endpoint.isEmpty ? null : endpoint,
+                          );
                     },
                     prefixIcon: const Icon(Icons.dns_outlined),
                   ),

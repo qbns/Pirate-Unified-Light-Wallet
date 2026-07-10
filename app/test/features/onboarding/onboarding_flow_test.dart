@@ -3,6 +3,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pirate_wallet/features/onboarding/onboarding_flow.dart';
 
 void main() {
+  group('PirateNetworkBirthdayHeight', () {
+    test('uses the configured fallback for each network', () {
+      expect(PirateNetwork.mainnet.defaultBirthdayHeight, 3_750_000);
+      expect(PirateNetwork.testnet.defaultBirthdayHeight, 61);
+      expect(PirateNetwork.regtest.defaultBirthdayHeight, 1);
+    });
+  });
+
   group('OnboardingController.reset', () {
     late ProviderContainer container;
 
@@ -60,6 +68,41 @@ void main() {
       final state = container.read(onboardingControllerProvider);
       expect(state.network, PirateNetwork.mainnet);
       expect(state.customEndpoint, isNull);
+    });
+
+    test('clears network-specific settings when switching networks', () {
+      final controller = container.read(onboardingControllerProvider.notifier);
+
+      controller
+        ..setNetwork(PirateNetwork.regtest)
+        ..setBirthdayHeight(42)
+        ..setCustomEndpoint('127.0.0.1:9067')
+        ..setActivationHeights(overwinter: 1, sapling: 2, orchard: 3)
+        ..setNetwork(PirateNetwork.mainnet);
+
+      final state = container.read(onboardingControllerProvider);
+      expect(state.network, PirateNetwork.mainnet);
+      expect(state.birthdayHeight, isNull);
+      expect(state.customEndpoint, isNull);
+      expect(state.overwinterHeight, isNull);
+      expect(state.saplingHeight, isNull);
+      expect(state.orchardHeight, isNull);
+    });
+
+    test('allows clearing custom network settings', () {
+      final controller = container.read(onboardingControllerProvider.notifier);
+
+      controller
+        ..setCustomEndpoint('127.0.0.1:9067')
+        ..setActivationHeights(overwinter: 1, sapling: 2, orchard: 3)
+        ..setCustomEndpoint(null)
+        ..setActivationHeights();
+
+      final state = container.read(onboardingControllerProvider);
+      expect(state.customEndpoint, isNull);
+      expect(state.overwinterHeight, isNull);
+      expect(state.saplingHeight, isNull);
+      expect(state.orchardHeight, isNull);
     });
   });
 }

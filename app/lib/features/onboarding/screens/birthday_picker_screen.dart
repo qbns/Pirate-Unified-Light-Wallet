@@ -170,11 +170,8 @@ class _BirthdayPickerScreenState extends ConsumerState<BirthdayPickerScreen> {
           ? 'My Pirate Wallet'.tr
           : 'Restored Wallet'.tr;
 
+      onboardingNotifier.setBirthdayHeight(selectedHeight);
       await onboardingNotifier.complete(walletName);
-
-      ref
-          .read(onboardingControllerProvider.notifier)
-          .setBirthdayHeight(selectedHeight);
 
       ref.invalidate(walletsExistProvider);
       final walletsExist = await ref.read(walletsExistProvider.future);
