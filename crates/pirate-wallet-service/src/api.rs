@@ -20,15 +20,15 @@
 use crate::models::*;
 use anyhow::{anyhow, Result};
 use hex;
-use orchard::note_encryption::OrchardDomain;
+use orchard::note_encryption::IronwoodDomain;
 use parking_lot::RwLock;
 use pirate_core::keys::{
-    orchard_extsk_hrp_for_network, ExtendedFullViewingKey, ExtendedSpendingKey,
-    OrchardExtendedFullViewingKey, OrchardExtendedSpendingKey, OrchardPaymentAddress,
+    ironwood_extsk_hrp_for_network, DiversifierScope, ExtendedFullViewingKey, ExtendedSpendingKey,
+    IronwoodExtendedFullViewingKey, IronwoodExtendedSpendingKey, IronwoodPaymentAddress,
     PaymentAddress,
 };
+use pirate_core::transaction::{read_pirate_transaction, PirateNetwork};
 use pirate_core::wallet::Wallet;
-use pirate_core::PirateNetwork;
 use pirate_core::{
     inspect_mnemonic as inspect_mnemonic_core, mnemonic::canonicalize_mnemonic,
     mnemonic::convert_mnemonic_language as convert_mnemonic_language_core, MnemonicInspection,
@@ -39,8 +39,10 @@ use pirate_storage_sqlite::{
     address_book::ColorTag as DbColorTag,
     passphrase_store, platform_keystore,
     security::{generate_salt, AppPassphrase, EncryptionAlgorithm, MasterKey, SealedKey},
-    Account, AccountKey, AddressType, Database, EncryptionKey, KeyScope, KeyType, KeystoreResult,
-    Repository, ScanQueueStorage, SpendabilityStateStorage, WalletSecret,
+    spending_protection, Account, AccountKey, Address as StoredAddress,
+    AddressScope as StoredAddressScope, AddressType, Database, EncryptionKey, KeyScope, KeyType,
+    KeystoreResult, NoteType as StoredNoteType, ReceivedNoteRecord, Repository, ScanQueueStorage,
+    SpendabilityStateStorage, WalletSecret,
 };
 use pirate_sync_lightd::client::{LightClient, RetryConfig};
 use pirate_sync_lightd::SyncEngine;
@@ -57,13 +59,15 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::Mutex;
 use std::sync::{Arc, Once};
 use std::time::Duration;
 use zcash_note_encryption::try_output_recovery_with_ovk;
 use zcash_primitives::merkle_tree::{read_commitment_tree, read_frontier_v0, read_frontier_v1};
 use zcash_primitives::transaction::components::sapling::zip212_enforcement;
-use zcash_primitives::transaction::Transaction;
-use zcash_protocol::consensus::{BlockHeight, BranchId};
+use zcash_protocol::consensus::BlockHeight;
+use zeroize::Zeroizing;
 
 pub(crate) mod address_book;
 pub(crate) mod addresses;
@@ -77,6 +81,7 @@ pub(crate) mod payment_disclosure;
 pub(crate) mod provisioning;
 pub(crate) mod qortal;
 pub(crate) mod qortal_p2sh;
+pub(crate) mod seed_account_discovery;
 pub(crate) mod seed_export;
 pub(crate) mod sync_control;
 pub(crate) mod tunnel;
@@ -89,11 +94,12 @@ pub use self::endpoint::{
 };
 use self::panic_duress::{ensure_not_decoy, is_decoy_mode_active};
 pub use self::payment_disclosure::{
-    export_orchard_payment_disclosure, export_payment_disclosures,
+    export_ironwood_payment_disclosure, export_payment_disclosures,
     export_sapling_payment_disclosure, verify_payment_disclosure,
 };
 pub use self::qortal::{
-    qortal_balance, qortal_list_transactions, qortal_send, qortal_sync_status, QortalSendRequest,
+    qortal_balance, qortal_list_transactions, qortal_list_transactions_partial, qortal_send,
+    qortal_sync_status, QortalSendRequest,
 };
 pub use self::qortal_p2sh::{QortalP2shRedeemRequest, QortalP2shSendRequest};
 pub use self::seed_export::SeedExportWarnings;
@@ -104,9 +110,8 @@ use self::wallet_registry::{
 };
 use encrypted_db::{
     app_passphrase, get_registry_setting, open_wallet_db_for, open_wallet_db_with_passphrase,
-    open_wallet_registry, set_registry_setting, set_wallet_base_dir_override, wallet_db_key_path,
-    wallet_db_keys, wallet_db_path_for, wallet_db_salt_path, wallet_registry_key_path,
-    wallet_registry_path, wallet_registry_salt_path,
+    open_wallet_registry, set_registry_setting, set_wallet_base_dir_override, wallet_db_keys,
+    wallet_db_path_for, wallet_registry_key_path, wallet_registry_path, wallet_registry_salt_path,
 };
 // Global state with thread-safe access
 lazy_static::lazy_static! {
@@ -114,8 +119,8 @@ lazy_static::lazy_static! {
     static ref WALLETS: Arc<RwLock<Vec<WalletMeta>>> = Arc::new(RwLock::new(Vec::new()));
     /// Currently active wallet ID
     static ref ACTIVE_WALLET: Arc<RwLock<Option<WalletId>>> = Arc::new(RwLock::new(None));
-    /// Network tunnel configuration (Tor default)
-    static ref TUNNEL_MODE: Arc<RwLock<TunnelMode>> = Arc::new(RwLock::new(TunnelMode::Tor));
+    /// Stashi transport configuration; consumer SDK builds always use Direct.
+    static ref TUNNEL_MODE: Arc<RwLock<TunnelMode>> = Arc::new(RwLock::new(tunnel::default_tunnel_mode()));
     /// Pending tunnel mode to persist once registry is available.
     static ref PENDING_TUNNEL_MODE: Arc<RwLock<Option<TunnelMode>>> = Arc::new(RwLock::new(None));
 }
@@ -134,6 +139,37 @@ thread_local! {
 }
 
 static REGISTRY_LOADED: AtomicBool = AtomicBool::new(false);
+/// Serializes every test (across every module in this crate) that mutates
+/// *or observes* the process-wide statics above (`WALLETS`, `ACTIVE_WALLET`,
+/// `REGISTRY_LOADED`, the `encrypted_db` cache, the passphrase store, decoy
+/// mode) via `configure_wallet_storage` or similar. Module-local test mutexes
+/// don't cut it here - two different `Mutex` instances don't block each other,
+/// so tests in different files still race and corrupt each other's
+/// SQLCipher-encrypted DBs unless they all serialize against this single,
+/// crate-wide lock.
+///
+/// Tests that only *read* this state still have to take the lock: a test that
+/// asserts the cold-start "App is locked" behaviour will otherwise observe
+/// another test's unlocked, already-loaded registry and get a completely
+/// different error.
+#[cfg(test)]
+pub(crate) static GLOBAL_WALLET_STATE_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
+/// Restore the process-wide wallet statics to their cold-start ("app locked,
+/// nothing loaded") values.
+///
+/// Call this right after taking [`GLOBAL_WALLET_STATE_TEST_MUTEX`] so a test
+/// starts from a known state regardless of what the previous test left behind
+/// (or failed to clean up after a panic).
+#[cfg(test)]
+pub(crate) fn reset_global_wallet_state_for_tests() {
+    passphrase_store::clear_passphrase();
+    panic_duress::deactivate_decoy();
+    REGISTRY_LOADED.store(false, Ordering::SeqCst);
+    *WALLETS.write() = Vec::new();
+    *ACTIVE_WALLET.write() = None;
+    encrypted_db::invalidate_all_wallet_db_caches();
+}
 static WALLET_DB_CACHE_EPOCH: AtomicU64 = AtomicU64::new(1);
 static PANIC_HOOK_ONCE: Once = Once::new();
 static RUNTIME_DIAGNOSTICS_ONCE: Once = Once::new();
@@ -158,9 +194,7 @@ fn recover_outgoing_memo_from_raw_tx(
         return None;
     }
 
-    let tx = Transaction::read(raw_tx_bytes, BranchId::Nu5)
-        .or_else(|_| Transaction::read(raw_tx_bytes, BranchId::Canopy))
-        .ok()?;
+    let tx = read_pirate_transaction(raw_tx_bytes).ok()?;
     let block_height = BlockHeight::from_u32(tx_height.unwrap_or(0));
     let sapling_zip212 = zip212_enforcement(&PirateNetwork::default(), block_height);
 
@@ -178,10 +212,10 @@ fn recover_outgoing_memo_from_raw_tx(
         }
     }
 
-    if let Some(bundle) = tx.orchard_bundle() {
+    if let Some(bundle) = tx.ironwood_bundle() {
         for ovk in orchard_ovks {
             for action in bundle.actions() {
-                let domain = OrchardDomain::for_action(action);
+                let domain = IronwoodDomain::for_action(action);
                 if let Some((_note, _address, memo)) = try_output_recovery_with_ovk(
                     &domain,
                     ovk,
@@ -255,12 +289,12 @@ fn collect_tx_recovery_context(wallet_id: &WalletId, txid: &str) -> Result<TxRec
     }
 
     if let Some(ref orchard_extsk) = secret.orchard_extsk {
-        if let Ok(extsk) = OrchardExtendedSpendingKey::from_bytes(orchard_extsk) {
+        if let Ok(extsk) = IronwoodExtendedSpendingKey::from_bytes(orchard_extsk) {
             push_orchard_ovk(extsk.to_extended_fvk().to_ovk());
         }
     } else if let Some(ref orchard_ivk) = secret.orchard_ivk {
         if orchard_ivk.len() == 137 {
-            if let Ok(fvk) = OrchardExtendedFullViewingKey::from_bytes(orchard_ivk) {
+            if let Ok(fvk) = IronwoodExtendedFullViewingKey::from_bytes(orchard_ivk) {
                 push_orchard_ovk(fvk.to_ovk());
             }
         }
@@ -278,11 +312,11 @@ fn collect_tx_recovery_context(wallet_id: &WalletId, txid: &str) -> Result<TxRec
         }
 
         if let Some(ref extsk_bytes) = key.orchard_extsk {
-            if let Ok(extsk) = OrchardExtendedSpendingKey::from_bytes(extsk_bytes) {
+            if let Ok(extsk) = IronwoodExtendedSpendingKey::from_bytes(extsk_bytes) {
                 push_orchard_ovk(extsk.to_extended_fvk().to_ovk());
             }
         } else if let Some(ref fvk_bytes) = key.orchard_fvk {
-            if let Ok(fvk) = OrchardExtendedFullViewingKey::from_bytes(fvk_bytes) {
+            if let Ok(fvk) = IronwoodExtendedFullViewingKey::from_bytes(fvk_bytes) {
                 push_orchard_ovk(fvk.to_ovk());
             }
         }
@@ -333,18 +367,6 @@ type TxRecoveryContext = (
     Vec<orchard::keys::OutgoingViewingKey>,
     Option<u32>,
 );
-
-fn format_branch_id_hex(branch_id: BranchId) -> String {
-    format!("{:08x}", u32::from(branch_id))
-}
-
-fn parse_branch_id_hex(hex_value: &str) -> Option<BranchId> {
-    let trimmed = hex_value.trim();
-    let normalized = trimmed.strip_prefix("0x").unwrap_or(trimmed);
-    u32::from_str_radix(normalized, 16)
-        .ok()
-        .and_then(|value| BranchId::try_from(value).ok())
-}
 
 fn unix_timestamp_millis() -> u64 {
     std::time::SystemTime::now()
@@ -596,29 +618,58 @@ fn install_debug_panic_hook() {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis();
-                let payload = truncate_for_log(&panic_info.to_string(), 4_096);
-                let payload = payload.replace('\"', "\\\"");
-                let thread_name = std::thread::current()
-                    .name()
-                    .unwrap_or("unnamed")
-                    .replace('\"', "\\\"");
-                let panic_location = panic_info
-                    .location()
-                    .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
-                    .unwrap_or_else(|| "unknown".to_string())
-                    .replace('\"', "\\\"");
-                let backtrace =
-                    truncate_for_log(&format!("{:?}", std::backtrace::Backtrace::force_capture()), 8_192)
-                        .replace('\"', "\\\"");
-                let _ = writeln!(
-                    file,
-                    r#"{{"id":"log_rust_panic","timestamp":{},"location":"api.rs","message":"unhandled rust panic","data":{{"panic":"{}","thread":"{}","panic_location":"{}","backtrace":"{}"}},"sessionId":"debug-session","runId":"run1","hypothesisId":"R"}}"#,
-                    ts, payload, thread_name, panic_location, backtrace
+                let payload = panic_info
+                    .payload()
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| {
+                        panic_info
+                            .payload()
+                            .downcast_ref::<String>()
+                            .map(String::as_str)
+                    })
+                    .unwrap_or("");
+                let diagnostics = pirate_core::debug_log::panic_diagnostics(
+                    payload,
+                    panic_info.location().map(|loc| loc.file()),
+                    panic_info.location().map(|loc| loc.line()),
                 );
+                let current_thread = std::thread::current();
+                let thread_name = match current_thread.name() {
+                    Some("tokio-rt-worker") => "tokio-rt-worker",
+                    Some("tokio-runtime-worker") => "tokio-runtime-worker",
+                    Some("main") => "main",
+                    None => "unnamed",
+                    _ => "other",
+                };
+                // Classify the payload in memory; never write raw panic text,
+                // backtraces or user-specific source paths to the diagnostic log.
+                let event = serde_json::json!({
+                    "id": "log_rust_panic",
+                    "timestamp": ts,
+                    "location": "api.rs",
+                    "message": "rust panic",
+                    "data": {
+                        "panic": "[REDACTED_SECRET]",
+                        "thread": thread_name,
+                        "panic_location": "[REDACTED_SECRET]",
+                        "backtrace": "[REDACTED_SECRET]",
+                        "panic_category": diagnostics.panic_category,
+                        "panic_source_file": diagnostics.panic_source_file,
+                        "panic_source_line": diagnostics.panic_source_line,
+                    },
+                    "sessionId": "debug-session",
+                    "runId": "run1",
+                    "hypothesisId": "R",
+                });
+                let _ = writeln!(file, "{event}");
             });
             update_runtime_marker(|m| {
                 m.insert("pid".to_string(), std::process::id().to_string());
-                m.insert("last_heartbeat_ms".to_string(), unix_timestamp_millis().to_string());
+                m.insert(
+                    "last_heartbeat_ms".to_string(),
+                    unix_timestamp_millis().to_string(),
+                );
                 m.insert("clean_shutdown".to_string(), "0".to_string());
                 m.insert("reason".to_string(), "panic".to_string());
             });
@@ -633,6 +684,23 @@ fn install_debug_panic_hook() {
 
 fn log_orchard_address_samples(_wallet_id: &WalletId) {
     // Address derivation samples are intentionally omitted from user diagnostics.
+}
+
+fn network_type_from_wallet_name(name: &str) -> (String, Option<String>) {
+    let mut network_type_opt = None;
+    let mut clean_name = name.to_string();
+    if clean_name.contains("[REGTEST]") {
+        network_type_opt = Some("regtest".to_string());
+        clean_name = clean_name
+            .replace(" [REGTEST]", "")
+            .replace("[REGTEST]", "");
+    } else if clean_name.contains("[TESTNET]") {
+        network_type_opt = Some("testnet".to_string());
+        clean_name = clean_name
+            .replace(" [TESTNET]", "")
+            .replace("[TESTNET]", "");
+    }
+    (clean_name, network_type_opt)
 }
 
 /// Create new wallet
@@ -651,21 +719,8 @@ pub fn create_wallet(
     sapling_height_opt: Option<u32>,
     orchard_height_opt: Option<u32>,
 ) -> Result<WalletId> {
-    let mut network_type_opt = network_type;
-    let mut clean_name = name.clone();
-    if network_type_opt.is_none() {
-        if clean_name.contains("[REGTEST]") {
-            network_type_opt = Some("regtest".to_string());
-            clean_name = clean_name
-                .replace(" [REGTEST]", "")
-                .replace("[REGTEST]", "");
-        } else if clean_name.contains("[TESTNET]") {
-            network_type_opt = Some("testnet".to_string());
-            clean_name = clean_name
-                .replace(" [TESTNET]", "")
-                .replace("[TESTNET]", "");
-        }
-    }
+    let (clean_name, inferred_network) = network_type_from_wallet_name(&name);
+    let network_type_opt = network_type.or(inferred_network);
 
     provisioning::create_wallet(
         clean_name,
@@ -697,21 +752,8 @@ pub fn restore_wallet(
     sapling_height_opt: Option<u32>,
     orchard_height_opt: Option<u32>,
 ) -> Result<WalletId> {
-    let mut network_type_opt = network_type;
-    let mut clean_name = name.clone();
-    if network_type_opt.is_none() {
-        if clean_name.contains("[REGTEST]") {
-            network_type_opt = Some("regtest".to_string());
-            clean_name = clean_name
-                .replace(" [REGTEST]", "")
-                .replace("[REGTEST]", "");
-        } else if clean_name.contains("[TESTNET]") {
-            network_type_opt = Some("testnet".to_string());
-            clean_name = clean_name
-                .replace(" [TESTNET]", "")
-                .replace("[TESTNET]", "");
-        }
-    }
+    let (clean_name, inferred_network) = network_type_from_wallet_name(&name);
+    let network_type_opt = network_type.or(inferred_network);
 
     provisioning::restore_wallet(
         clean_name,
@@ -762,7 +804,12 @@ where
             let mut engine = sync.lock().await;
             let cancel = engine.cancel_flag();
             tokio::select! {
-                _ = cancel.cancelled() => Err(anyhow!("Sync cancelled")),
+                // Keep cancellation typed so exit handlers can distinguish an orderly
+                // stop from a sync failure instead of matching on a message string.
+                _ = cancel.cancelled() => {
+                    Err(anyhow::Error::from(pirate_sync_lightd::Error::Cancelled)
+                        .context("Sync cancelled"))
+                }
                 result = task(&mut engine) => result,
             }
         })
@@ -844,6 +891,7 @@ fn reset_runtime_state_for_storage_switch() {
     }
 
     sync_control::clear_all_runtime_state();
+    spending_protection::lock_all_signing_sessions();
     encrypted_db::invalidate_all_wallet_db_caches();
     endpoint::clear_cached_lightd_endpoints();
     passphrase_store::clear_passphrase();
@@ -851,7 +899,7 @@ fn reset_runtime_state_for_storage_switch() {
 
     *WALLETS.write() = Vec::new();
     *ACTIVE_WALLET.write() = None;
-    *TUNNEL_MODE.write() = TunnelMode::Tor;
+    *TUNNEL_MODE.write() = tunnel::default_tunnel_mode();
     *PENDING_TUNNEL_MODE.write() = None;
     REGISTRY_LOADED.store(false, Ordering::SeqCst);
 }
@@ -963,23 +1011,152 @@ pub fn get_spendability_status(wallet_id: WalletId) -> Result<SpendabilityStatus
     sync_control::get_spendability_status(wallet_id)
 }
 
+fn signing_credential_marker(wallet_id: &str) -> Vec<u8> {
+    format!("pirate-wallet-signing-session/v1/{wallet_id}").into_bytes()
+}
+
+/// Add a wallet-scoped encryption layer to all spend-capable key material.
+///
+/// This is opt-in so existing Flutter, CLI, and native consumers keep their
+/// current unlock contract. Viewing keys and synchronized chain data remain
+/// usable while the signing session is locked.
+pub fn enable_wallet_signing_protection(
+    wallet_id: WalletId,
+    session_credential: String,
+) -> Result<WalletSigningStatus> {
+    ensure_not_decoy("Enable wallet signing protection")?;
+    let credential = Zeroizing::new(session_credential);
+    if credential.len() < 16 {
+        return Err(anyhow!(
+            "A wallet signing credential must contain at least 16 characters"
+        ));
+    }
+    let (_db, repo) = open_wallet_db_for(&wallet_id)?;
+    let secret = repo
+        .get_wallet_secret(&wallet_id)?
+        .ok_or_else(|| anyhow!("No wallet secret found for {}", wallet_id))?;
+    let salt = generate_salt();
+    let key = AppPassphrase::derive_key(&credential, &salt)
+        .map_err(|error| anyhow!("Failed to derive wallet signing key: {error}"))?;
+    let credential_check = key
+        .encrypt(&signing_credential_marker(&wallet_id))
+        .map_err(|error| anyhow!("Failed to protect wallet signing credential: {error}"))?;
+
+    repo.enable_signing_protection(
+        &wallet_id,
+        secret.account_id,
+        &salt,
+        &credential_check,
+        &key,
+    )?;
+    spending_protection::unlock_signing_session(wallet_id.clone(), key);
+    Ok(WalletSigningStatus {
+        protection_enabled: true,
+        unlocked: true,
+    })
+}
+
+/// Unlock signing for one protected wallet for the lifetime of this process session.
+pub fn unlock_wallet_signing(
+    wallet_id: WalletId,
+    session_credential: String,
+) -> Result<WalletSigningStatus> {
+    ensure_not_decoy("Unlock wallet signing")?;
+    let credential = Zeroizing::new(session_credential);
+    let (_db, repo) = open_wallet_db_for(&wallet_id)?;
+    let protection = repo
+        .get_signing_protection(&wallet_id)?
+        .ok_or_else(|| anyhow!("Wallet signing protection is not enabled"))?;
+    let key = AppPassphrase::derive_key(&credential, &protection.kdf_salt)
+        .map_err(|error| anyhow!("Failed to derive wallet signing key: {error}"))?;
+    let marker = key
+        .decrypt(&protection.credential_check)
+        .map_err(|_| anyhow!("ERR_SIGNING_CREDENTIAL_INVALID"))?;
+    if marker != signing_credential_marker(&wallet_id) {
+        return Err(anyhow!("ERR_SIGNING_CREDENTIAL_INVALID"));
+    }
+    spending_protection::unlock_signing_session(wallet_id, key);
+    Ok(WalletSigningStatus {
+        protection_enabled: true,
+        unlocked: true,
+    })
+}
+
+/// Clear one wallet's in-memory signing credential and cached database handles.
+pub fn lock_wallet_signing(wallet_id: WalletId) -> Result<WalletSigningStatus> {
+    let (_db, repo) = open_wallet_db_for(&wallet_id)?;
+    let protection_enabled = repo.get_signing_protection(&wallet_id)?.is_some();
+    drop(repo);
+    drop(_db);
+    spending_protection::lock_signing_session(&wallet_id);
+    encrypted_db::invalidate_wallet_db_cache_for(&wallet_id);
+    Ok(WalletSigningStatus {
+        protection_enabled,
+        unlocked: false,
+    })
+}
+
+/// Clear every in-memory signing credential and cached wallet database handle.
+pub fn lock_all_wallet_signing() -> Result<()> {
+    spending_protection::lock_all_signing_sessions();
+    encrypted_db::invalidate_all_wallet_db_caches();
+    Ok(())
+}
+
+/// Return whether signing protection is enabled and currently unlocked.
+pub fn get_wallet_signing_status(wallet_id: WalletId) -> Result<WalletSigningStatus> {
+    let (_db, repo) = open_wallet_db_for(&wallet_id)?;
+    let protection_enabled = repo.get_signing_protection(&wallet_id)?.is_some();
+    Ok(WalletSigningStatus {
+        protection_enabled,
+        unlocked: protection_enabled
+            && spending_protection::is_signing_session_unlocked(&wallet_id),
+    })
+}
+
+pub(super) fn require_wallet_signing_session(wallet_id: &str) -> Result<()> {
+    let (_db, repo) = open_wallet_db_for(wallet_id)?;
+    if repo.get_signing_protection(wallet_id)?.is_some()
+        && !spending_protection::is_signing_session_unlocked(wallet_id)
+    {
+        return Err(anyhow!(
+            "ERR_SIGNING_SESSION_LOCKED: unlock this wallet before signing"
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_primary_account_key(
     repo: &Repository,
     wallet_id: &str,
     secret: &WalletSecret,
 ) -> Result<i64> {
-    let keys = repo.get_account_keys(secret.account_id)?;
     let meta = get_wallet_meta(wallet_id)?;
+    ensure_primary_account_key_at_birthday(repo, secret, meta.birthday_height)
+}
+
+fn ensure_primary_account_key_at_birthday(
+    repo: &Repository,
+    secret: &WalletSecret,
+    birthday_height: u32,
+) -> Result<i64> {
+    if !secret.extsk.is_empty() {
+        let (key_id, _) = repo
+            .reconcile_primary_seed_account_key(secret, i64::from(birthday_height))
+            .map_err(|error| anyhow!(error.to_string()))?;
+        let _ = repo.backfill_address_key_id(secret.account_id, key_id);
+        let _ = repo.backfill_note_key_id(key_id);
+        return Ok(key_id);
+    }
+
+    let keys = repo.get_account_keys(secret.account_id)?;
     if let Some(existing) = keys
         .iter()
-        .find(|k| k.key_type == KeyType::Seed && k.key_scope == KeyScope::Account)
+        .find(|key| key.key_type == KeyType::ImportView && key.key_scope == KeyScope::Account)
     {
         if let Some(id) = existing.id {
-            if existing.birthday_height != meta.birthday_height as i64 {
-                let mut updated = existing.clone();
-                updated.birthday_height = meta.birthday_height as i64;
-                let encrypted = repo.encrypt_account_key_fields(&updated)?;
-                let _ = repo.upsert_account_key(&encrypted);
+            if existing.birthday_height > i64::from(birthday_height) {
+                repo.lower_account_key_birthday(id, birthday_height)?;
             }
             let _ = repo.backfill_address_key_id(secret.account_id, id);
             let _ = repo.backfill_note_key_id(id);
@@ -987,44 +1164,7 @@ fn ensure_primary_account_key(
         }
     }
 
-    let sapling_extsk = ExtendedSpendingKey::from_bytes(&secret.extsk)?;
-    let dfvk_bytes = match secret.dfvk.as_ref() {
-        Some(bytes) => Some(bytes.clone()),
-        None => Some(sapling_extsk.to_extended_fvk().to_bytes()),
-    };
-
-    let orchard_fvk_bytes = match secret.orchard_extsk.as_ref() {
-        Some(bytes) => {
-            let extsk = OrchardExtendedSpendingKey::from_bytes(bytes)
-                .map_err(|e| anyhow!("Invalid Orchard spending key bytes: {}", e))?;
-            Some(extsk.to_extended_fvk().to_bytes())
-        }
-        None => None,
-    };
-
-    let key = AccountKey {
-        id: None,
-        account_id: secret.account_id,
-        key_type: KeyType::Seed,
-        key_scope: KeyScope::Account,
-        label: Some("Seed".to_string()),
-        birthday_height: meta.birthday_height as i64,
-        created_at: chrono::Utc::now().timestamp(),
-        spendable: true,
-        sapling_extsk: Some(secret.extsk.clone()),
-        sapling_dfvk: dfvk_bytes,
-        orchard_extsk: secret.orchard_extsk.clone(),
-        orchard_fvk: orchard_fvk_bytes,
-        encrypted_mnemonic: secret.encrypted_mnemonic.clone(),
-    };
-
-    let encrypted_key = repo.encrypt_account_key_fields(&key)?;
-    let key_id = repo
-        .upsert_account_key(&encrypted_key)
-        .map_err(|e| anyhow!(e.to_string()))?;
-    let _ = repo.backfill_address_key_id(secret.account_id, key_id);
-    let _ = repo.backfill_note_key_id(key_id);
-    Ok(key_id)
+    Err(anyhow!("Watch-only account key not found"))
 }
 
 /// Get active wallet ID
@@ -1044,18 +1184,17 @@ pub fn set_wallet_birthday_height(wallet_id: WalletId, birthday_height: u32) -> 
 
 /// Delete wallet and its local database
 pub fn delete_wallet(wallet_id: WalletId) -> Result<()> {
+    let wallet_id_for_cancel = wallet_id.clone();
+    run_on_runtime_blocking(move || async move {
+        sync_control::cancel_sync_internal(wallet_id_for_cancel, true).await
+    })?;
+    spending_protection::lock_signing_session(&wallet_id);
     wallet_registry::delete_wallet(wallet_id)
 }
 
 // ============================================================================
 // Addresses
 // ============================================================================
-
-/// Helper: Determine if Orchard addresses should be generated based on network and height
-fn orchard_activation_override(wallet_id: &WalletId) -> Result<Option<u32>> {
-    let endpoint = get_lightd_endpoint_config(wallet_id.clone())?;
-    Ok(endpoint::orchard_activation_override_height(&endpoint))
-}
 
 fn wallet_network_type(wallet_id: &WalletId) -> Result<NetworkType> {
     let wallet = get_wallet_meta(wallet_id)?;
@@ -1076,9 +1215,10 @@ fn address_prefix_network_type(wallet_id: &WalletId) -> Result<NetworkType> {
     ))
 }
 
-fn should_generate_orchard(wallet_id: &WalletId) -> Result<bool> {
+fn should_generate_ironwood(wallet_id: &WalletId) -> Result<bool> {
     let wallet = get_wallet_meta(wallet_id)?;
-    let network = Network::from_type(wallet_network_type(wallet_id)?);
+    // Honor per-wallet activation-height overrides (regtest/testnet tooling).
+    let network = wallet.to_network();
 
     // Get current block height from sync state
     let (_db, _repo) = open_wallet_db_for(wallet_id)?;
@@ -1091,18 +1231,27 @@ fn should_generate_orchard(wallet_id: &WalletId) -> Result<bool> {
         current_height
     };
 
-    // Check if Orchard is activated at current height
-    if let Some(override_height) = orchard_activation_override(wallet_id)? {
-        return Ok(effective_height >= override_height);
-    }
+    Ok(network.is_ironwood_active_with_resolved_height(
+        effective_height,
+        sync_state.ironwood_activation_height,
+    ))
+}
 
-    Ok(network.is_orchard_active(effective_height))
+/// Whether new receive addresses for this wallet should be Ironwood
+/// (Orchard) rather than Sapling, based on the wallet's synced height.
+///
+/// Exposed so callers deriving addresses through a spend-key-independent
+/// path (e.g. `generate_address_for_key`, for watch-only wallets) can match
+/// the same Sapling/Ironwood switchover `next_receive_address` applies for
+/// spend-capable wallets.
+pub fn is_ironwood_active_for_wallet(wallet_id: WalletId) -> Result<bool> {
+    should_generate_ironwood(&wallet_id)
 }
 
 /// Get current receive address for wallet
 ///
-/// Returns the current diversified Sapling address from storage.
-/// If no address exists, generates and stores the first address (index 0).
+/// Returns the current external address for the active shielded pool.
+/// If no address exists in that pool, generates and stores its first address.
 /// Call `next_receive_address` to rotate to a new unlinkable address.
 pub fn current_receive_address(wallet_id: WalletId) -> Result<String> {
     addresses::current_receive_address(wallet_id)
@@ -1111,7 +1260,7 @@ pub fn current_receive_address(wallet_id: WalletId) -> Result<String> {
 /// Generate next receive address (diversifier rotation)
 ///
 /// Increments the diversifier index to generate a fresh, unlinkable address.
-/// Address type (Sapling or Orchard) is determined by network and current block height.
+/// Address type (Sapling or Ironwood) is determined by network and current block height.
 /// Previous addresses remain valid for receiving funds.
 pub fn next_receive_address(wallet_id: WalletId) -> Result<String> {
     addresses::next_receive_address(wallet_id)
@@ -1161,12 +1310,61 @@ pub fn set_address_color_tag(
     Ok(())
 }
 
+/// Get user-managed display preferences for wallet addresses.
+pub fn list_address_display_preferences(
+    wallet_id: WalletId,
+) -> Result<Vec<AddressDisplayPreferenceInfo>> {
+    if is_decoy_mode_active() {
+        return Ok(Vec::new());
+    }
+    let (_db, repo) = open_wallet_db_for(&wallet_id)?;
+    let secret = repo
+        .get_wallet_secret(&wallet_id)?
+        .ok_or_else(|| anyhow!("Wallet secret not found for {}", wallet_id))?;
+
+    Ok(repo
+        .get_address_display_preferences(secret.account_id)?
+        .into_iter()
+        .map(|preference| AddressDisplayPreferenceInfo {
+            address_id: preference.address_id,
+            is_pinned: preference.is_pinned,
+            is_archived: preference.is_archived,
+        })
+        .collect())
+}
+
+/// Pin or unpin a wallet address in user interfaces.
+pub fn set_address_pinned(wallet_id: WalletId, address_id: i64, is_pinned: bool) -> Result<()> {
+    ensure_not_decoy("Pin address")?;
+    let (_db, repo) = open_wallet_db_for(&wallet_id)?;
+    let secret = repo
+        .get_wallet_secret(&wallet_id)?
+        .ok_or_else(|| anyhow!("Wallet secret not found for {}", wallet_id))?;
+    repo.set_address_pinned(secret.account_id, address_id, is_pinned)?;
+    Ok(())
+}
+
+/// Archive or restore a wallet address in user interfaces.
+pub fn set_address_archived(wallet_id: WalletId, address_id: i64, is_archived: bool) -> Result<()> {
+    ensure_not_decoy("Archive address")?;
+    let (_db, repo) = open_wallet_db_for(&wallet_id)?;
+    let secret = repo
+        .get_wallet_secret(&wallet_id)?
+        .ok_or_else(|| anyhow!("Wallet secret not found for {}", wallet_id))?;
+    repo.set_address_archived(secret.account_id, address_id, is_archived)?;
+    Ok(())
+}
+
 /// Get all addresses for wallet with labels
 pub fn list_addresses(wallet_id: WalletId) -> Result<Vec<AddressInfo>> {
     addresses::list_addresses(wallet_id)
 }
 
 /// Get per-address balances for a wallet (optionally filtered by key group).
+///
+/// Without `key_id`, this returns external receive-address rows only. Supplying
+/// a key ID also includes internal change addresses owned by that key group.
+/// Use [`get_balance`] for wallet totals, including internal change.
 pub fn list_address_balances(
     wallet_id: WalletId,
     key_id: Option<i64>,
@@ -1183,9 +1381,9 @@ fn address_matches_expected_network_prefix(
         (AddressType::Sapling, NetworkType::Mainnet) => address.starts_with("zs1"),
         (AddressType::Sapling, NetworkType::Testnet) => address.starts_with("ztestsapling1"),
         (AddressType::Sapling, NetworkType::Regtest) => address.starts_with("zregtestsapling1"),
-        (AddressType::Orchard, NetworkType::Mainnet) => address.starts_with("pirate1"),
-        (AddressType::Orchard, NetworkType::Testnet) => address.starts_with("pirate-test1"),
-        (AddressType::Orchard, NetworkType::Regtest) => address.starts_with("pirate-regtest1"),
+        (AddressType::Ironwood, NetworkType::Mainnet) => address.starts_with("pirate1"),
+        (AddressType::Ironwood, NetworkType::Testnet) => address.starts_with("pirate-test1"),
+        (AddressType::Ironwood, NetworkType::Regtest) => address.starts_with("pirate-regtest1"),
     }
 }
 
@@ -1325,10 +1523,10 @@ pub fn validate_address(address: String) -> Result<AddressValidation> {
         });
     }
 
-    if OrchardPaymentAddress::decode_any_network(&address).is_ok() {
+    if IronwoodPaymentAddress::decode_any_network(&address).is_ok() {
         return Ok(AddressValidation {
             is_valid: true,
-            address_type: Some(ShieldedAddressType::Orchard),
+            address_type: Some(ShieldedAddressType::Ironwood),
             reason: None,
         });
     }
@@ -1354,24 +1552,24 @@ pub fn export_sapling_viewing_key(wallet_id: WalletId) -> Result<String> {
     key_management::export_sapling_viewing_key(wallet_id)
 }
 
-/// Export Orchard Extended Full Viewing Key as Bech32 (for watch-only wallets)
+/// Export Ironwood Extended Full Viewing Key as Bech32 (for watch-only wallets)
 ///
 /// Returns Bech32-encoded string with the network-specific HRP.
-/// Uses the standard Orchard viewing key export format.
+/// Uses the standard Ironwood viewing key export format.
 /// Use export_sapling_viewing_key() for Sapling viewing keys (zxviews... format).
-pub fn export_orchard_viewing_key(wallet_id: WalletId) -> Result<String> {
-    key_management::export_orchard_viewing_key(wallet_id)
+pub fn export_ironwood_viewing_key(wallet_id: WalletId) -> Result<String> {
+    key_management::export_ironwood_viewing_key(wallet_id)
 }
 
 /// Import viewing keys (watch-only wallet).
 ///
-/// Supports Sapling viewing keys (zxviews...) and Orchard extended viewing keys (bech32).
-/// If both are provided, creates a watch-only wallet that can view both Sapling and Orchard transactions.
+/// Supports Sapling viewing keys (zxviews...) and Ironwood extended viewing keys (bech32).
+/// If both are provided, creates a watch-only wallet that can view both Sapling and Ironwood transactions.
 #[allow(clippy::too_many_arguments)]
 pub fn import_viewing_wallet(
     name: String,
     sapling_viewing_key: Option<String>,
-    orchard_viewing_key: Option<String>,
+    ironwood_viewing_key: Option<String>,
     birthday: u32,
     network_type: Option<String>,
     endpoint: Option<String>,
@@ -1382,7 +1580,7 @@ pub fn import_viewing_wallet(
     provisioning::import_viewing_wallet(
         name,
         sapling_viewing_key,
-        orchard_viewing_key,
+        ironwood_viewing_key,
         birthday,
         network_type,
         endpoint,
@@ -1401,6 +1599,11 @@ pub fn list_key_groups(wallet_id: WalletId) -> Result<Vec<KeyGroupInfo>> {
     key_management::list_key_groups(wallet_id)
 }
 
+/// Add the next one or five durable ZIP-32 accounts derived from the wallet seed.
+pub fn add_next_seed_accounts(wallet_id: WalletId, count: u32) -> Result<Vec<u32>> {
+    seed_account_discovery::add_next_seed_accounts(&wallet_id, count)
+}
+
 /// Export viewing/spending keys for a specific key group.
 pub fn export_key_group_keys(wallet_id: WalletId, key_id: i64) -> Result<KeyExportInfo> {
     key_management::export_key_group_keys(wallet_id, key_id)
@@ -1415,20 +1618,79 @@ pub fn list_addresses_for_key(wallet_id: WalletId, key_id: i64) -> Result<Vec<Ke
 pub fn generate_address_for_key(
     wallet_id: WalletId,
     key_id: i64,
-    use_orchard: bool,
+    use_ironwood: bool,
 ) -> Result<String> {
-    key_management::generate_address_for_key(wallet_id, key_id, use_orchard)
+    key_management::generate_address_for_key(wallet_id, key_id, use_ironwood)
 }
 
 /// Import a spending key into an existing wallet.
 pub fn import_spending_key(
     wallet_id: WalletId,
     sapling_key: Option<String>,
-    orchard_key: Option<String>,
+    ironwood_key: Option<String>,
     label: Option<String>,
     birthday_height: u32,
 ) -> Result<i64> {
-    key_management::import_spending_key(wallet_id, sapling_key, orchard_key, label, birthday_height)
+    run_on_runtime_blocking(move || {
+        key_management::import_spending_key(
+            wallet_id,
+            sapling_key,
+            ironwood_key,
+            label,
+            birthday_height,
+        )
+    })
+}
+
+/// Import from an async host without blocking its sync cancellation runtime.
+pub async fn import_spending_key_async(
+    wallet_id: WalletId,
+    sapling_key: Option<String>,
+    ironwood_key: Option<String>,
+    label: Option<String>,
+    birthday_height: u32,
+) -> Result<i64> {
+    key_management::import_spending_key(
+        wallet_id,
+        sapling_key,
+        ironwood_key,
+        label,
+        birthday_height,
+    )
+    .await
+}
+
+/// Remove a separately imported spending key and its key-owned wallet data.
+/// Refuses removal until sync is validated and that key has no unspent funds.
+pub fn remove_imported_spending_key(wallet_id: WalletId, key_id: i64) -> Result<()> {
+    run_on_runtime_blocking(move || key_management::remove_imported_spending_key(wallet_id, key_id))
+}
+
+/// Async-host variant of imported spending-key removal.
+pub async fn remove_imported_spending_key_async(wallet_id: WalletId, key_id: i64) -> Result<()> {
+    key_management::remove_imported_spending_key(wallet_id, key_id).await
+}
+
+/// Import one spending key only after proving a caller-supplied address.
+pub async fn import_spending_key_verified(
+    wallet_id: WalletId,
+    pool: VerifiedSpendingKeyPool,
+    spending_key: String,
+    expected_address: String,
+    address_index: u32,
+    label: Option<String>,
+    birthday_height: u32,
+) -> Result<VerifiedSpendingKeyImport> {
+    key_management::import_spending_key_verified(
+        wallet_id,
+        pool,
+        spending_key,
+        expected_address,
+        address_index,
+        label,
+        birthday_height,
+    )
+    .await
 }
 
 /// Export mnemonic seed through the raw advanced path.
@@ -1593,7 +1855,12 @@ mod kdf_seed_handoff_tests {
 
     #[test]
     fn kdf_seed_handoff_rejects_locked_app_before_wallet_lookup() {
-        passphrase_store::clear_passphrase();
+        // Locking the app is a process-wide mutation, and the assertion below
+        // only holds while nothing else unlocks it again.
+        let _guard = GLOBAL_WALLET_STATE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reset_global_wallet_state_for_tests();
         let error = export_seed_for_kdf("missing-wallet".to_string())
             .expect_err("locked app must not export a KDF seed")
             .to_string();
@@ -1605,7 +1872,12 @@ mod kdf_seed_handoff_tests {
 
     #[test]
     fn kdf_seed_handoff_rejects_decoy_mode() {
-        panic_duress::deactivate_decoy();
+        // Decoy mode is process-wide: while it is on, every other test in this
+        // binary sees the decoy registry instead of its own wallets.
+        let _guard = GLOBAL_WALLET_STATE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reset_global_wallet_state_for_tests();
         panic_duress::set_panic_pin("1234".to_string()).unwrap();
         assert!(panic_duress::verify_panic_pin("1234".to_string()).unwrap());
 
@@ -1779,6 +2051,12 @@ pub async fn broadcast_tx(signed: SignedTx) -> Result<TxId> {
     run_on_runtime(move || tx_flow::broadcast_tx(signed)).await
 }
 
+/// Broadcast using the endpoint and repair state belonging to `wallet_id`.
+pub async fn broadcast_tx_for_wallet(wallet_id: WalletId, signed: SignedTx) -> Result<TxId> {
+    ensure_not_decoy("Broadcast transaction")?;
+    run_on_runtime(move || tx_flow::broadcast_tx_for_wallet(wallet_id, signed)).await
+}
+
 /// Estimate fee for transaction without building it
 pub fn estimate_fee(num_outputs: usize, has_memo: bool, fee_policy: Option<String>) -> Result<u64> {
     let calculator = FeeCalculator::new();
@@ -1924,10 +2202,114 @@ pub struct WitnessRefreshOutcome {
     pub sapling_updated: usize,
     pub sapling_missing: usize,
     pub sapling_errors: usize,
-    pub orchard_requested: usize,
-    pub orchard_updated: usize,
-    pub orchard_missing: usize,
-    pub orchard_errors: usize,
+    pub ironwood_requested: usize,
+    pub ironwood_updated: usize,
+    pub ironwood_missing: usize,
+    pub ironwood_errors: usize,
+}
+
+fn update_wallet_endpoint_metadata<F>(
+    wallets: &RwLock<Vec<WalletMeta>>,
+    wallet_id: &str,
+    detected_network_type: Option<NetworkType>,
+    endpoint_url: Option<String>,
+    persist: F,
+) -> Result<(NetworkType, NetworkType)>
+where
+    F: FnOnce(&WalletMeta) -> Result<()>,
+{
+    let mut wallets = wallets.write();
+    let wallet = wallets
+        .iter_mut()
+        .find(|wallet| wallet.id == wallet_id)
+        .ok_or_else(|| anyhow!("Wallet not found: {}", wallet_id))?;
+    let old_network_type = match wallet.network_type.as_deref().unwrap_or("mainnet") {
+        "testnet" => NetworkType::Testnet,
+        "regtest" => NetworkType::Regtest,
+        _ => NetworkType::Mainnet,
+    };
+    let new_network_type = detected_network_type.unwrap_or(old_network_type);
+    let mut updated_wallet = wallet.clone();
+    updated_wallet.network_type = Some(format!("{:?}", new_network_type).to_lowercase());
+    if let Some(endpoint) = endpoint_url {
+        updated_wallet.endpoint = Some(endpoint);
+    }
+
+    persist(&updated_wallet)?;
+    *wallet = updated_wallet;
+
+    Ok((old_network_type, new_network_type))
+}
+
+#[cfg(test)]
+mod endpoint_update_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn wallet_meta(network_type: &str) -> WalletMeta {
+        WalletMeta {
+            id: "endpoint-wallet".to_string(),
+            name: "Endpoint Wallet".to_string(),
+            created_at: 1,
+            watch_only: false,
+            birthday_height: 1,
+            network_type: Some(network_type.to_string()),
+            endpoint: None,
+            overwinter_height: None,
+            sapling_height: None,
+            orchard_height: None,
+        }
+    }
+
+    #[test]
+    fn endpoint_metadata_update_releases_the_wallet_registry_lock() {
+        let wallets = RwLock::new(vec![wallet_meta("mainnet")]);
+        let persisted = Cell::new(false);
+
+        let (old_network, new_network) = update_wallet_endpoint_metadata(
+            &wallets,
+            "endpoint-wallet",
+            Some(NetworkType::Testnet),
+            Some("http://127.0.0.1:8067".into()),
+            |updated| {
+                assert_eq!(updated.network_type.as_deref(), Some("testnet"));
+                assert_eq!(updated.endpoint.as_deref(), Some("http://127.0.0.1:8067"));
+                persisted.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(old_network, NetworkType::Mainnet);
+        assert_eq!(new_network, NetworkType::Testnet);
+        assert!(persisted.get());
+        let wallets = wallets
+            .try_read()
+            .expect("endpoint follow-up work must be able to read the registry");
+        assert_eq!(wallets[0].network_type.as_deref(), Some("testnet"));
+        assert_eq!(
+            wallets[0].endpoint.as_deref(),
+            Some("http://127.0.0.1:8067")
+        );
+    }
+
+    #[test]
+    fn endpoint_metadata_update_does_not_publish_failed_persistence() {
+        let wallets = RwLock::new(vec![wallet_meta("mainnet")]);
+
+        let error = update_wallet_endpoint_metadata(
+            &wallets,
+            "endpoint-wallet",
+            Some(NetworkType::Testnet),
+            Some("http://127.0.0.1:8067".into()),
+            |_| Err(anyhow!("persistence failed")),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("persistence failed"));
+        assert_eq!(wallets.read()[0].network_type.as_deref(), Some("mainnet"));
+        assert_eq!(wallets.read()[0].endpoint, None);
+    }
 }
 
 /// Set lightwalletd endpoint
@@ -1936,95 +2318,102 @@ pub fn set_lightd_endpoint(
     url: String,
     tls_pin_opt: Option<String>,
 ) -> Result<()> {
+    set_lightd_endpoint_pool(wallet_id, url, tls_pin_opt, Vec::new())
+}
+
+/// Set a lightwalletd endpoint with an explicit same-network failover pool.
+///
+/// Existing callers remain single-source because [`set_lightd_endpoint`] always
+/// supplies an empty pool. Applications must opt in and provide every alternate.
+pub fn set_lightd_endpoint_pool(
+    wallet_id: WalletId,
+    url: String,
+    tls_pin_opt: Option<String>,
+    failover_endpoints: Vec<String>,
+) -> Result<()> {
     ensure_wallet_registry_loaded()?;
     let was_running = sync_control::is_sync_running(wallet_id.clone()).unwrap_or(false);
-    let endpoint =
-        endpoint::endpoint_from_url(&url, DEFAULT_LIGHTD_USE_TLS, tls_pin_opt.clone(), None)?;
+    // Bare host:port without a scheme defaults to non-TLS for local developer
+    // endpoints so regtest/testnet lightwalletd remains reachable without certs.
+    let default_use_tls = if url.contains("://") {
+        DEFAULT_LIGHTD_USE_TLS
+    } else {
+        let host = url.split(':').next().unwrap_or(&url);
+        !pirate_net::is_local_host(host)
+    };
+    let mut endpoint =
+        endpoint::endpoint_from_url(&url, default_use_tls, tls_pin_opt.clone(), None)?;
+    if pirate_net::is_local_host(&endpoint.host) && !url.starts_with("https://") {
+        endpoint.use_tls = false;
+    }
+    let failover_endpoints = endpoint::normalize_failover_endpoints(&endpoint, failover_endpoints)?;
+    endpoint.automatic_failover = !failover_endpoints.is_empty();
+    endpoint.failover_endpoints = failover_endpoints;
+    endpoint.is_configured = true;
     // Detect network type from endpoint (best effort).
     // Unknown endpoints keep current wallet network instead of forcing mainnet.
     let detected_network_type =
         endpoint::detect_network_from_endpoint(&endpoint.host, endpoint.port);
 
     let endpoint_url = endpoint.url();
+    let automatic_failover = endpoint.automatic_failover;
+    let failover_count = endpoint.failover_endpoints.len();
 
     tracing::info!(
         "Set lightd endpoint for wallet {}: {} (detected network: {:?})",
         wallet_id,
-        endpoint.url(),
+        endpoint_url,
         detected_network_type
     );
 
-    endpoint::cache_lightd_endpoint(wallet_id.clone(), endpoint.clone());
+    let registry_db = open_wallet_registry()?;
+    let endpoint_key = format!("lightd_endpoint_{}", wallet_id);
+    let pin_key = format!("lightd_tls_pin_{}", wallet_id);
+    let failover_key = format!("lightd_failover_endpoints_{}", wallet_id);
+    let failover_json = endpoint
+        .automatic_failover
+        .then(|| serde_json::to_string(&endpoint.failover_endpoints))
+        .transpose()?;
+    let (old_network_type, new_network_type) = update_wallet_endpoint_metadata(
+        &WALLETS,
+        &wallet_id,
+        detected_network_type,
+        Some(endpoint_url.clone()),
+        |wallet| {
+            persist_wallet_meta(&registry_db, wallet)?;
+            set_registry_setting(&registry_db, &endpoint_key, Some(&endpoint_url))?;
+            set_registry_setting(&registry_db, &pin_key, tls_pin_opt.as_deref())?;
+            set_registry_setting(&registry_db, &failover_key, failover_json.as_deref())?;
+            Ok(())
+        },
+    )?;
+    endpoint::cache_lightd_endpoint(wallet_id.clone(), endpoint);
 
-    // Update wallet network type
-    let mut wallets = WALLETS.write();
-    if let Some(wallet) = wallets.iter_mut().find(|w| w.id == wallet_id) {
-        let old_network_type = match wallet.network_type.as_deref().unwrap_or("mainnet") {
-            "testnet" => NetworkType::Testnet,
-            "regtest" => NetworkType::Regtest,
-            _ => NetworkType::Mainnet,
-        };
-        let new_network_type = detected_network_type.unwrap_or(old_network_type);
-        wallet.network_type = Some(format!("{:?}", new_network_type).to_lowercase());
-        let registry_db = open_wallet_registry()?;
-        persist_wallet_meta(&registry_db, wallet)?;
-        tracing::info!(
-            "Updated wallet {} network type to {:?}",
-            wallet_id,
-            new_network_type
-        );
+    tracing::info!(
+        "Updated wallet {} network type to {:?}",
+        wallet_id,
+        new_network_type
+    );
 
-        {
-            let ts = chrono::Utc::now().timestamp_millis();
-            pirate_core::debug_log::with_locked_file(|file| {
-                let _ = writeln!(
-                    file,
-                    r#"{{"id":"log_set_lightd_endpoint","timestamp":{},"location":"api.rs:set_lightd_endpoint","message":"set_lightd_endpoint","data":{{"wallet_id":"{}","endpoint":"{}","old_network":"{:?}","new_network":"{:?}"}},"sessionId":"debug-session","runId":"run1","hypothesisId":"N"}}"#,
-                    ts, wallet_id, endpoint_url, old_network_type, new_network_type
-                );
-            });
-        }
-
-        if old_network_type != new_network_type {
-            if let Ok((_db, repo)) = open_wallet_db_for(&wallet_id) {
-                if let Err(err) = repo.clear_chain_state() {
-                    tracing::warn!(
-                        "Failed to clear chain state for wallet {} after network change: {:?}",
-                        wallet_id,
-                        err
-                    );
-                }
-            }
-        }
-
-        if old_network_type != new_network_type {
-            if let Err(err) =
-                rederive_wallet_keys_for_network(&wallet_id, old_network_type, new_network_type)
-            {
-                tracing::warn!(
-                    "Failed to re-derive keys for wallet {}: {:?}",
-                    wallet_id,
-                    err
-                );
-            }
-        } else {
-            let ts = chrono::Utc::now().timestamp_millis();
-            pirate_core::debug_log::with_locked_file(|file| {
-                let _ = writeln!(
-                    file,
-                    r#"{{"id":"log_rederive_skip","timestamp":{},"location":"api.rs:set_lightd_endpoint","message":"rederive skipped (same network)","data":{{"wallet_id":"{}","network":"{:?}"}},"sessionId":"debug-session","runId":"run1","hypothesisId":"N"}}"#,
-                    ts, wallet_id, new_network_type
-                );
-            });
-        }
-
-        // Persist endpoint per wallet so it survives restarts.
-        let endpoint_key = format!("lightd_endpoint_{}", wallet_id);
-        let pin_key = format!("lightd_tls_pin_{}", wallet_id);
-        set_registry_setting(&registry_db, &endpoint_key, Some(&endpoint_url))?;
-        set_registry_setting(&registry_db, &pin_key, tls_pin_opt.as_deref())?;
+    {
+        let ts = chrono::Utc::now().timestamp_millis();
+        pirate_core::debug_log::with_locked_file(|file| {
+            let _ = writeln!(
+                file,
+                r#"{{"id":"log_set_lightd_endpoint","timestamp":{},"location":"api.rs:set_lightd_endpoint","message":"set_lightd_endpoint","data":{{"wallet_id":"{}","endpoint":"{}","automatic_failover":{},"failover_count":{},"old_network":"{:?}","new_network":"{:?}"}},"sessionId":"debug-session","runId":"run1","hypothesisId":"N"}}"#,
+                ts,
+                wallet_id,
+                endpoint_url,
+                automatic_failover,
+                failover_count,
+                old_network_type,
+                new_network_type
+            );
+        });
     }
 
+    // Sync cancellation reopens the wallet database and reads `WALLETS`, so it
+    // must run after `update_wallet_endpoint_metadata` releases the write lock.
     if let Err(err) = run_on_runtime_blocking({
         let wallet_id = wallet_id.clone();
         move || async move { sync_control::cancel_sync_internal(wallet_id, true).await }
@@ -2034,6 +2423,37 @@ pub fn set_lightd_endpoint(
             wallet_id,
             err
         );
+    }
+
+    if old_network_type != new_network_type {
+        if let Ok((_db, repo)) = open_wallet_db_for(&wallet_id) {
+            if let Err(err) = repo.clear_chain_state() {
+                tracing::warn!(
+                    "Failed to clear chain state for wallet {} after network change: {:?}",
+                    wallet_id,
+                    err
+                );
+            }
+        }
+
+        if let Err(err) =
+            rederive_wallet_keys_for_network(&wallet_id, old_network_type, new_network_type)
+        {
+            tracing::warn!(
+                "Failed to re-derive keys for wallet {}: {:?}",
+                wallet_id,
+                err
+            );
+        }
+    } else {
+        let ts = chrono::Utc::now().timestamp_millis();
+        pirate_core::debug_log::with_locked_file(|file| {
+            let _ = writeln!(
+                file,
+                r#"{{"id":"log_rederive_skip","timestamp":{},"location":"api.rs:set_lightd_endpoint","message":"rederive skipped (same network)","data":{{"wallet_id":"{}","network":"{:?}"}},"sessionId":"debug-session","runId":"run1","hypothesisId":"N"}}"#,
+                ts, wallet_id, new_network_type
+            );
+        });
     }
 
     sync_control::clear_wallet_sync_state(&wallet_id);
@@ -2053,6 +2473,74 @@ pub fn get_lightd_endpoint(wallet_id: WalletId) -> Result<String> {
 /// Get full endpoint configuration
 pub fn get_lightd_endpoint_config(wallet_id: WalletId) -> Result<LightdEndpoint> {
     endpoint::get_lightd_endpoint_config(wallet_id)
+}
+
+/// Probe every configured endpoint and report the active canonical candidate.
+pub async fn get_lightd_endpoint_pool_diagnostics(
+    wallet_id: WalletId,
+) -> Result<EndpointPoolDiagnostics> {
+    get_wallet_meta(&wallet_id)?;
+    let endpoint = get_lightd_endpoint_config(wallet_id.clone())?;
+    let configured_endpoint = endpoint.url();
+    let client_config = tunnel::light_client_config_for_endpoint(
+        &endpoint,
+        RetryConfig::default(),
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    );
+    let client = LightClient::with_config(client_config);
+    let health = client.probe_endpoints().await;
+    let selected_endpoint = client.active_endpoint().await;
+    let active_endpoint = health
+        .iter()
+        .find(|entry| entry.healthy && entry.endpoint == selected_endpoint)
+        .map(|entry| entry.endpoint.clone());
+    let endpoints = health
+        .into_iter()
+        .map(|entry| EndpointHealthDiagnostic {
+            active: active_endpoint.as_deref() == Some(entry.endpoint.as_str()),
+            endpoint: entry.endpoint,
+            healthy: entry.healthy,
+            tip_height: entry.tip_height,
+            latency_ms: entry.latency_ms,
+            reason: entry.reason,
+        })
+        .collect();
+
+    Ok(EndpointPoolDiagnostics {
+        wallet_id,
+        configured_endpoint,
+        active_endpoint,
+        automatic_failover: endpoint.automatic_failover,
+        endpoints,
+    })
+}
+
+fn stored_address_is_owned(
+    address: &StoredAddress,
+    prefix_network: NetworkType,
+    sapling_fvk: &ExtendedFullViewingKey,
+    ironwood_fvk: &IronwoodExtendedFullViewingKey,
+) -> bool {
+    let scope = match address.address_scope {
+        StoredAddressScope::External => DiversifierScope::External,
+        StoredAddressScope::Internal => DiversifierScope::Internal,
+    };
+
+    match address.address_type {
+        AddressType::Sapling => {
+            PaymentAddress::decode_for_network(prefix_network, &address.address)
+                .ok()
+                .and_then(|decoded| sapling_fvk.diversifier_index(&decoded))
+                .is_some_and(|(_, recovered_scope)| recovered_scope == scope)
+        }
+        AddressType::Ironwood => {
+            IronwoodPaymentAddress::decode_for_network(prefix_network, &address.address)
+                .ok()
+                .and_then(|decoded| ironwood_fvk.diversifier_index(&decoded, scope))
+                .is_some()
+        }
+    }
 }
 
 fn infer_key_network_type_from_addresses(
@@ -2080,7 +2568,7 @@ fn infer_key_network_type_from_addresses(
         mnemonic,
         Some(mnemonic_language),
     )?;
-    let orchard_master = OrchardExtendedSpendingKey::master(&seed_bytes)?;
+    let orchard_master = IronwoodExtendedSpendingKey::master(&seed_bytes)?;
     let candidates = [
         NetworkType::Mainnet,
         NetworkType::Testnet,
@@ -2107,17 +2595,7 @@ fn infer_key_network_type_from_addresses(
 
         let mut matches = 0usize;
         for addr in &addresses {
-            let derived = match addr.address_type {
-                AddressType::Orchard => {
-                    let orchard_addr = orchard_fvk.address_at(addr.diversifier_index);
-                    orchard_addr.encode_for_network(prefix_network)?
-                }
-                AddressType::Sapling => {
-                    let payment_addr = sapling_fvk.derive_address(addr.diversifier_index);
-                    payment_addr.encode_for_network(prefix_network)
-                }
-            };
-            if derived == addr.address {
+            if stored_address_is_owned(addr, prefix_network, &sapling_fvk, &orchard_fvk) {
                 matches += 1;
             }
         }
@@ -2300,7 +2778,7 @@ fn rederive_wallet_keys_for_network(
         &mnemonic,
         Some(mnemonic_language),
     )?;
-    let orchard_master = OrchardExtendedSpendingKey::master(&seed_bytes)?;
+    let orchard_master = IronwoodExtendedSpendingKey::master(&seed_bytes)?;
     let orchard_extsk = orchard_master.derive_account(new_network.coin_type, 0)?;
 
     secret.extsk = new_extsk.to_bytes();
@@ -2485,6 +2963,25 @@ pub fn get_balance(wallet_id: WalletId) -> Result<Balance> {
     // Standard confirmation depth for wallet spendability.
     const MIN_DEPTH: u64 = 1;
 
+    if !suppress_live_reads {
+        let initialized_legacy = repo.initialize_legacy_outgoing_expiries(
+            secret.account_id,
+            current_height,
+            tx_flow::TRANSACTION_EXPIRY_BLOCKS,
+        )?;
+        let released_notes =
+            repo.release_expired_outgoing_notes(secret.account_id, current_height)?;
+        if initialized_legacy > 0 || released_notes > 0 {
+            tracing::info!(
+                wallet_id = %wallet_id,
+                initialized_legacy,
+                released_notes,
+                current_height,
+                "Reconciled outgoing transaction expiry state"
+            );
+        }
+    }
+
     let unspent = repo.get_unspent_notes(secret.account_id)?;
 
     // #region agent log
@@ -2583,7 +3080,7 @@ pub fn get_balance(wallet_id: WalletId) -> Result<Balance> {
     Ok(balance)
 }
 
-/// Get optional advanced split balances for the Sapling and Orchard pools.
+/// Get optional advanced split balances for the Sapling and Ironwood pools.
 pub fn get_shielded_pool_balances(wallet_id: WalletId) -> Result<ShieldedPoolBalances> {
     if is_decoy_mode_active() {
         let zero = Balance {
@@ -2593,7 +3090,7 @@ pub fn get_shielded_pool_balances(wallet_id: WalletId) -> Result<ShieldedPoolBal
         };
         return Ok(ShieldedPoolBalances {
             sapling: zero.clone(),
-            orchard: zero,
+            ironwood: zero,
         });
     }
 
@@ -2611,7 +3108,7 @@ pub fn get_shielded_pool_balances(wallet_id: WalletId) -> Result<ShieldedPoolBal
         spendable: 0,
         pending: 0,
     };
-    let mut orchard = Balance {
+    let mut ironwood = Balance {
         total: 0,
         spendable: 0,
         pending: 0,
@@ -2626,7 +3123,7 @@ pub fn get_shielded_pool_balances(wallet_id: WalletId) -> Result<ShieldedPoolBal
             note.height > 0 && current_height.saturating_sub(note.height as u64) + 1 >= MIN_DEPTH;
         let target = match note.note_type {
             pirate_storage_sqlite::models::NoteType::Sapling => &mut sapling,
-            pirate_storage_sqlite::models::NoteType::Orchard => &mut orchard,
+            pirate_storage_sqlite::models::NoteType::Ironwood => &mut ironwood,
         };
         target.total = target.total.saturating_add(value);
         if is_spendable {
@@ -2636,13 +3133,14 @@ pub fn get_shielded_pool_balances(wallet_id: WalletId) -> Result<ShieldedPoolBal
         }
     }
 
-    Ok(ShieldedPoolBalances { sapling, orchard })
+    Ok(ShieldedPoolBalances { sapling, ironwood })
 }
 
 /// List transactions
 ///
 /// Returns transaction history from the database, aggregated by transaction ID.
-/// Transactions are sorted by height descending (newest first).
+/// Pending transactions are returned first, followed by confirmed transactions
+/// in descending block-height order.
 pub fn list_transactions(wallet_id: WalletId, limit: Option<u32>) -> Result<Vec<TxInfo>> {
     if is_decoy_mode_active() {
         return Ok(Vec::new());
@@ -2704,8 +3202,31 @@ pub fn list_transactions(wallet_id: WalletId, limit: Option<u32>) -> Result<Vec<
     // Get current height from sync state
     let sync_storage = pirate_storage_sqlite::SyncStateStorage::new(&db);
     let sync_state = sync_storage.load_sync_state()?;
-    // Use the best known synced height for confirmation display stability.
-    let current_height = sync_state.local_height.max(sync_state.target_height);
+    // Only locally scanned blocks can prove that an unconfirmed transaction
+    // reached its consensus expiry height. The advertised target remains useful
+    // for confirmation display, but never for releasing locked notes.
+    let local_height = sync_state.local_height;
+    let current_height = local_height.max(sync_state.target_height);
+
+    let lifecycle_height = if suppress_live_reads { 0 } else { local_height };
+    if !suppress_live_reads {
+        let initialized_legacy = repo.initialize_legacy_outgoing_expiries(
+            secret.account_id,
+            local_height,
+            tx_flow::TRANSACTION_EXPIRY_BLOCKS,
+        )?;
+        let released_notes =
+            repo.release_expired_outgoing_notes(secret.account_id, local_height)?;
+        if initialized_legacy > 0 || released_notes > 0 {
+            tracing::info!(
+                wallet_id = %wallet_id,
+                initialized_legacy,
+                released_notes,
+                local_height,
+                "Reconciled outgoing transaction expiry state"
+            );
+        }
+    }
 
     // Confirmation thresholds for transaction display.
     const RECEIVE_MIN_DEPTH: u64 = 1;
@@ -2716,7 +3237,7 @@ pub fn list_transactions(wallet_id: WalletId, limit: Option<u32>) -> Result<Vec<
     let tx_records = repo.get_transactions_with_options(
         secret.account_id,
         limit,
-        current_height,
+        lifecycle_height,
         RECEIVE_MIN_DEPTH,
         split_transfers,
     )?;
@@ -2744,7 +3265,7 @@ pub fn list_transactions(wallet_id: WalletId, limit: Option<u32>) -> Result<Vec<
             };
 
             // Decode memo from bytes to string (if present).
-            // Use protocol-aware decoder so both Sapling and Orchard memo bytes
+            // Use the protocol-aware decoder so Sapling and Ironwood memos
             // render consistently in the transaction list.
             let memo_str = tx.memo.and_then(|memo_bytes| {
                 pirate_sync_lightd::sapling::full_decrypt::decode_memo(&memo_bytes)
@@ -2762,6 +3283,8 @@ pub fn list_transactions(wallet_id: WalletId, limit: Option<u32>) -> Result<Vec<
                 fee: tx.fee,
                 memo: memo_str,
                 confirmed,
+                expired: tx.expired,
+                expiry_height: tx.expiry_height,
             }
         })
         .collect();
@@ -2778,6 +3301,250 @@ pub fn list_transactions(wallet_id: WalletId, limit: Option<u32>) -> Result<Vec<
     sync_control::put_cached_transactions(&wallet_id, limit, &transactions);
 
     Ok(transactions)
+}
+
+fn deposit_address_scope(scope: Option<StoredAddressScope>) -> DepositAddressScope {
+    match scope {
+        Some(StoredAddressScope::External) => DepositAddressScope::External,
+        Some(StoredAddressScope::Internal) => DepositAddressScope::Internal,
+        None => DepositAddressScope::Unknown,
+    }
+}
+
+fn addressed_deposit_from_record(
+    record: ReceivedNoteRecord,
+    addresses_by_id: &HashMap<i64, StoredAddress>,
+    addresses_by_string: &HashMap<String, StoredAddress>,
+    network_type: NetworkType,
+    current_height: u64,
+) -> Result<AddressedDeposit> {
+    let linked_address = record.address_id.and_then(|id| addresses_by_id.get(&id));
+    let derived_address = record.note.as_deref().and_then(|note_bytes| {
+        addresses::note_address_string(record.note_type, note_bytes, network_type, true)
+    });
+
+    if let (Some(derived), Some(linked)) = (derived_address.as_ref(), linked_address) {
+        if derived != &linked.address {
+            return Err(anyhow!(
+                "Stored address link does not match received output {} {:?} {}",
+                record.txid,
+                record.note_type,
+                record.output_index
+            ));
+        }
+    }
+
+    let address = derived_address
+        .or_else(|| linked_address.map(|entry| entry.address.clone()))
+        .ok_or_else(|| {
+            anyhow!(
+                "Unable to attribute received output {} {:?} {} to an address",
+                record.txid,
+                record.note_type,
+                record.output_index
+            )
+        })?;
+    let address_scope = addresses_by_string
+        .get(&address)
+        .map(|entry| entry.address_scope)
+        .or_else(|| linked_address.map(|entry| entry.address_scope));
+    let pool = match record.note_type {
+        StoredNoteType::Sapling => ShieldedAddressType::Sapling,
+        StoredNoteType::Ironwood => ShieldedAddressType::Ironwood,
+    };
+    let output_index = u32::try_from(record.output_index).map_err(|_| {
+        anyhow!(
+            "Invalid output index for received output {}: {}",
+            record.txid,
+            record.output_index
+        )
+    })?;
+    let value = u64::try_from(record.value).map_err(|_| {
+        anyhow!(
+            "Invalid value for received output {} {:?} {}",
+            record.txid,
+            record.note_type,
+            record.output_index
+        )
+    })?;
+    let height = if record.height > 0 {
+        Some(u32::try_from(record.height).map_err(|_| {
+            anyhow!(
+                "Invalid height for received output {}: {}",
+                record.txid,
+                record.height
+            )
+        })?)
+    } else {
+        None
+    };
+    let confirmations = height
+        .map(u64::from)
+        .filter(|height| current_height >= *height)
+        .map(|height| current_height.saturating_sub(height).saturating_add(1))
+        .unwrap_or(0)
+        .min(u64::from(u32::MAX)) as u32;
+
+    Ok(AddressedDeposit {
+        txid: record.txid,
+        pool,
+        output_index,
+        address,
+        address_scope: deposit_address_scope(address_scope),
+        height,
+        timestamp: record.timestamp,
+        value,
+        confirmations,
+        confirmed: confirmations > 0,
+    })
+}
+
+/// List canonical incoming shielded outputs attributed to their receiving addresses.
+///
+/// The optional limit applies to outputs after canonicalization, not to wallet-level
+/// transactions. Each result is uniquely identified by `(txid, pool, output_index)`.
+pub fn list_incoming_deposits(
+    wallet_id: WalletId,
+    limit: Option<u32>,
+) -> Result<Vec<AddressedDeposit>> {
+    if is_decoy_mode_active() {
+        return Ok(Vec::new());
+    }
+
+    let (db, repo) = open_wallet_db_for(&wallet_id)?;
+    let secret = repo
+        .get_wallet_secret(&wallet_id)?
+        .ok_or_else(|| anyhow!("No wallet secret found for {}", wallet_id))?;
+    let sync_state = pirate_storage_sqlite::SyncStateStorage::new(&db).load_sync_state()?;
+    let addresses = repo.get_all_addresses(secret.account_id)?;
+    let addresses_by_id = addresses
+        .iter()
+        .filter_map(|address| address.id.map(|id| (id, address.clone())))
+        .collect::<HashMap<_, _>>();
+    let addresses_by_string = addresses
+        .into_iter()
+        .map(|address| (address.address.clone(), address))
+        .collect::<HashMap<_, _>>();
+    let network_type = address_prefix_network_type(&wallet_id)?;
+    let mut deposits = repo
+        .get_canonical_received_notes(secret.account_id)?
+        .into_iter()
+        .map(|record| {
+            addressed_deposit_from_record(
+                record,
+                &addresses_by_id,
+                &addresses_by_string,
+                network_type,
+                sync_state.local_height,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    if let Some(limit) = limit {
+        deposits.truncate(limit as usize);
+    }
+
+    Ok(deposits)
+}
+
+const MAX_TRANSACTION_PAGE_SIZE: u32 = 200;
+
+fn transaction_matches_cursor(tx: &TxInfo, cursor: &TransactionCursor) -> bool {
+    tx.txid == cursor.txid && tx.amount == cursor.amount
+}
+
+fn transaction_is_after_cursor(tx: &TxInfo, cursor: &TransactionCursor) -> bool {
+    let cursor_pending = cursor.height.is_none();
+    let tx_pending = tx.height.is_none();
+    match (cursor_pending, tx_pending) {
+        // Pending rows are ordered by broadcast time, which is intentionally
+        // absent from the public cursor. If that exact row disappeared, resume
+        // at confirmed history instead of inventing a txid-based order.
+        (true, true) => false,
+        (true, false) => true,
+        (false, true) => false,
+        (false, false) => cursor
+            .height
+            .cmp(&tx.height)
+            .then_with(|| cursor.txid.cmp(&tx.txid))
+            .then_with(|| cursor.amount.cmp(&tx.amount))
+            .is_gt(),
+    }
+}
+
+fn paginate_transaction_snapshot(
+    transactions: &[TxInfo],
+    cursor: Option<&TransactionCursor>,
+    page_size: usize,
+) -> TransactionPage {
+    let start = cursor
+        .map(|cursor| {
+            transactions
+                .iter()
+                .position(|tx| transaction_matches_cursor(tx, cursor))
+                .map(|index| index + 1)
+                .or_else(|| {
+                    transactions
+                        .iter()
+                        .position(|tx| transaction_is_after_cursor(tx, cursor))
+                })
+                .unwrap_or(transactions.len())
+        })
+        .unwrap_or(0);
+    let end = start.saturating_add(page_size).min(transactions.len());
+    let page_transactions = transactions[start..end].to_vec();
+    let next_cursor = if end < transactions.len() {
+        page_transactions.last().map(|tx| TransactionCursor {
+            height: tx.height,
+            txid: tx.txid.clone(),
+            amount: tx.amount,
+        })
+    } else {
+        None
+    };
+
+    TransactionPage {
+        transactions: page_transactions,
+        next_cursor,
+    }
+}
+
+/// List one stable page of transaction history.
+///
+/// A cursor identifies the last entry returned by the previous page. This
+/// avoids offset drift when newly discovered transactions are inserted at the
+/// front of history while a caller is paging through older entries.
+pub fn list_transactions_page(
+    wallet_id: WalletId,
+    cursor: Option<TransactionCursor>,
+    page_size: u32,
+) -> Result<TransactionPage> {
+    if page_size == 0 || page_size > MAX_TRANSACTION_PAGE_SIZE {
+        return Err(anyhow!(
+            "Transaction page size must be between 1 and {}",
+            MAX_TRANSACTION_PAGE_SIZE
+        ));
+    }
+
+    let snapshot = if cursor.is_some() {
+        sync_control::get_complete_transaction_snapshot(&wallet_id)
+    } else {
+        None
+    };
+    let snapshot = match snapshot {
+        Some(snapshot) => snapshot,
+        None => {
+            let transactions = list_transactions(wallet_id.clone(), None)?;
+            sync_control::get_complete_transaction_snapshot(&wallet_id)
+                .unwrap_or_else(|| Arc::from(transactions))
+        }
+    };
+
+    Ok(paginate_transaction_snapshot(
+        &snapshot,
+        cursor.as_ref(),
+        page_size as usize,
+    ))
 }
 
 /// List wallet notes for inspection.
@@ -2797,7 +3564,11 @@ pub fn list_notes(wallet_id: WalletId, all_notes: bool) -> Result<Vec<crate::mod
         .into_iter()
         .map(|note| crate::models::NoteInfo {
             id: note.id,
-            note_type: format!("{:?}", note.note_type),
+            note_type: match note.note_type {
+                pirate_storage_sqlite::models::NoteType::Sapling => "Sapling",
+                pirate_storage_sqlite::models::NoteType::Ironwood => "Ironwood",
+            }
+            .to_string(),
             value: note.value,
             spent: note.spent,
             height: note.height,
@@ -2815,6 +3586,10 @@ pub fn list_notes(wallet_id: WalletId, all_notes: bool) -> Result<Vec<crate::mod
 
 /// Clear wallet chain-derived state.
 pub fn clear_wallet_state(wallet_id: WalletId) -> Result<()> {
+    let wallet_id_for_cancel = wallet_id.clone();
+    run_on_runtime_blocking(move || async move {
+        sync_control::cancel_sync_internal(wallet_id_for_cancel, true).await
+    })?;
     let (_db, repo) = open_wallet_db_for(&wallet_id)?;
     repo.clear_chain_state()?;
     sync_control::clear_wallet_sync_state(&wallet_id);
@@ -3007,7 +3782,7 @@ async fn fetch_transaction_memo_inner(
         };
 
         let default_orchard_ivk = if let Some(ref extsk_bytes) = secret.orchard_extsk {
-            OrchardExtendedSpendingKey::from_bytes(extsk_bytes)
+            IronwoodExtendedSpendingKey::from_bytes(extsk_bytes)
                 .map(|extsk| extsk.to_extended_fvk().to_ivk_bytes())
                 .ok()
         } else if let Some(ref orchard_ivk_bytes) = secret.orchard_ivk {
@@ -3016,7 +3791,7 @@ async fn fetch_transaction_memo_inner(
                 ivk.copy_from_slice(&orchard_ivk_bytes[..64]);
                 Some(ivk)
             } else {
-                OrchardExtendedFullViewingKey::from_bytes(orchard_ivk_bytes)
+                IronwoodExtendedFullViewingKey::from_bytes(orchard_ivk_bytes)
                     .ok()
                     .map(|fvk| fvk.to_ivk_bytes())
             }
@@ -3047,12 +3822,12 @@ async fn fetch_transaction_memo_inner(
         }
 
         if let Some(ref orchard_extsk) = secret.orchard_extsk {
-            if let Ok(extsk) = OrchardExtendedSpendingKey::from_bytes(orchard_extsk) {
+            if let Ok(extsk) = IronwoodExtendedSpendingKey::from_bytes(orchard_extsk) {
                 push_orchard_ovk(extsk.to_extended_fvk().to_ovk());
             }
         } else if let Some(ref orchard_ivk) = secret.orchard_ivk {
             if orchard_ivk.len() == 137 {
-                if let Ok(fvk) = OrchardExtendedFullViewingKey::from_bytes(orchard_ivk) {
+                if let Ok(fvk) = IronwoodExtendedFullViewingKey::from_bytes(orchard_ivk) {
                     push_orchard_ovk(fvk.to_ovk());
                 }
             }
@@ -3070,11 +3845,11 @@ async fn fetch_transaction_memo_inner(
             }
 
             if let Some(ref extsk_bytes) = key.orchard_extsk {
-                if let Ok(extsk) = OrchardExtendedSpendingKey::from_bytes(extsk_bytes) {
+                if let Ok(extsk) = IronwoodExtendedSpendingKey::from_bytes(extsk_bytes) {
                     push_orchard_ovk(extsk.to_extended_fvk().to_ovk());
                 }
             } else if let Some(ref fvk_bytes) = key.orchard_fvk {
-                if let Ok(fvk) = OrchardExtendedFullViewingKey::from_bytes(fvk_bytes) {
+                if let Ok(fvk) = IronwoodExtendedFullViewingKey::from_bytes(fvk_bytes) {
                     push_orchard_ovk(fvk.to_ovk());
                 }
             }
@@ -3146,7 +3921,7 @@ async fn fetch_transaction_memo_inner(
                         sapling_candidates.push((note.output_index, ivk, commitment));
                     }
                 }
-                pirate_storage_sqlite::models::NoteType::Orchard => {
+                pirate_storage_sqlite::models::NoteType::Ironwood => {
                     if !seen_orchard_output_indices.insert(note.output_index) {
                         continue;
                     }
@@ -3158,13 +3933,13 @@ async fn fetch_transaction_memo_inner(
                                 .get_account_key_by_id(key_id)?
                                 .ok_or_else(|| anyhow!("Key group not found"))?;
                             let ivk = if let Some(ref bytes) = key.orchard_extsk {
-                                OrchardExtendedSpendingKey::from_bytes(bytes)
+                                IronwoodExtendedSpendingKey::from_bytes(bytes)
                                     .map(|extsk| extsk.to_extended_fvk().to_ivk_bytes())
-                                    .map_err(|e| anyhow!("Invalid Orchard spending key: {}", e))?
+                                    .map_err(|e| anyhow!("Invalid Ironwood spending key: {}", e))?
                             } else if let Some(ref bytes) = key.orchard_fvk {
-                                OrchardExtendedFullViewingKey::from_bytes(bytes)
+                                IronwoodExtendedFullViewingKey::from_bytes(bytes)
                                     .map(|fvk| fvk.to_ivk_bytes())
-                                    .map_err(|e| anyhow!("Invalid Orchard viewing key: {}", e))?
+                                    .map_err(|e| anyhow!("Invalid Ironwood viewing key: {}", e))?
                             } else {
                                 continue;
                             };
@@ -3323,7 +4098,7 @@ async fn fetch_transaction_memo_inner(
         }
     }
 
-    // Decrypt Orchard memo candidates.
+    // Decrypt Ironwood memo candidates.
     for (idx, orchard_ivk, cmx_opt) in &orchard_candidates {
         match pirate_sync_lightd::orchard::full_decrypt::decrypt_orchard_memo_from_raw_tx_with_ivk_bytes(
             &raw_tx_bytes,
@@ -3339,21 +4114,21 @@ async fn fetch_transaction_memo_inner(
                     account_id,
                     &txid_bytes,
                     *idx,
-                    Some(pirate_storage_sqlite::models::NoteType::Orchard),
+                    Some(pirate_storage_sqlite::models::NoteType::Ironwood),
                     Some(&memo_bytes),
                 )?;
 
                 // Decode and return
                 let memo_str =
                     pirate_sync_lightd::sapling::full_decrypt::decode_memo(&memo_bytes);
-                tracing::info!("Fetched and stored Orchard memo for tx {} output {}", txid, idx);
+                tracing::info!("Fetched and stored Ironwood memo for tx {} output {}", txid, idx);
                 if memo_str.is_some() || output_index.is_some() {
                     return Ok(memo_str);
                 }
             }
             Ok(None) => continue,
             Err(e) => {
-                tracing::warn!("Failed to decrypt Orchard memo for output {}: {}", idx, e);
+                tracing::warn!("Failed to decrypt Ironwood memo for output {}: {}", idx, e);
                 continue;
             }
         }
@@ -3451,11 +4226,7 @@ pub fn convert_mnemonic_language(
 pub fn get_network_info() -> Result<NetworkInfo> {
     let net = if let Some(id) = ACTIVE_WALLET.read().as_ref() {
         if let Ok(meta) = get_wallet_meta(id) {
-            match meta.network_type.as_deref() {
-                Some("testnet") => pirate_params::Network::testnet(),
-                Some("regtest") => pirate_params::Network::regtest(),
-                _ => pirate_params::Network::mainnet(),
-            }
+            meta.to_network()
         } else {
             pirate_params::Network::mainnet()
         }
@@ -3839,21 +4610,35 @@ pub async fn validate_consensus_branch(wallet_id: WalletId) -> Result<ConsensusB
         .await
         .map_err(|e| anyhow!("Failed to fetch lightwalletd info: {}", e))?;
 
-    let network = PirateNetwork::new(wallet_network_type(&wallet_id)?);
-    let server_height_u32 = u32::try_from(info.block_height)
-        .map_err(|_| anyhow!("Server height out of range: {}", info.block_height))?;
-    let sdk_branch = BranchId::for_height(&network, BlockHeight::from_u32(server_height_u32));
-    let server_branch = parse_branch_id_hex(&info.consensus_branch_id);
+    let network_type = wallet_network_type(&wallet_id)?;
+    let (db, _repo) = open_wallet_db_for(&wallet_id)?;
+    let sync_storage = pirate_storage_sqlite::SyncStateStorage::new(&db);
+    let known_activation_height = Network::from_type(network_type)
+        .ironwood_activation_height
+        .or(sync_storage.load_sync_state()?.ironwood_activation_height);
+    let activation_height = pirate_sync_lightd::resolve_ironwood_activation_height(
+        &client,
+        network_type,
+        info.block_height,
+        &info.consensus_branch_id,
+        known_activation_height,
+    )
+    .await?;
+    if activation_height != known_activation_height {
+        sync_storage.set_ironwood_activation_height(activation_height)?;
+    }
 
-    let sdk_branch_hex = Some(format_branch_id_hex(sdk_branch));
-    let server_branch_hex = server_branch.map(format_branch_id_hex);
-    let has_server_branch = server_branch.is_some();
+    let check = pirate_sync_lightd::check_consensus_branch_with_activation_height(
+        network_type,
+        info.block_height,
+        &info.consensus_branch_id,
+        activation_height,
+    )?;
+    let is_valid = check.is_valid();
+    let sdk_branch_hex = Some(check.sdk_branch_id);
+    let server_branch_hex = check.server_branch_id;
+    let has_server_branch = server_branch_hex.is_some();
     let has_sdk_branch = true;
-    let is_valid = server_branch == Some(sdk_branch);
-    let server_u32 = server_branch.map(u32::from);
-    let sdk_u32 = u32::from(sdk_branch);
-    let is_server_newer = server_u32.map(|value| value > sdk_u32).unwrap_or(false);
-    let is_sdk_newer = server_u32.map(|value| sdk_u32 > value).unwrap_or(false);
     let error_message = if is_valid {
         None
     } else if let Some(server_branch_hex) = server_branch_hex.clone() {
@@ -3874,8 +4659,8 @@ pub async fn validate_consensus_branch(wallet_id: WalletId) -> Result<ConsensusB
         is_valid,
         has_server_branch,
         has_sdk_branch,
-        is_server_newer,
-        is_sdk_newer,
+        is_server_newer: false,
+        is_sdk_newer: false,
         error_message,
     })
 }
@@ -3893,5 +4678,100 @@ pub async fn qortal_redeem_p2sh(
 ) -> Result<String> {
     qortal_p2sh::qortal_redeem_p2sh(wallet_id, request).await
 }
+
+#[cfg(test)]
+mod stored_address_ownership_tests {
+    use super::*;
+
+    const MNEMONIC: &str =
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    fn viewing_keys() -> (ExtendedFullViewingKey, IronwoodExtendedFullViewingKey) {
+        let sapling =
+            ExtendedSpendingKey::from_mnemonic_with_account(MNEMONIC, NetworkType::Mainnet, 0)
+                .unwrap()
+                .to_extended_fvk();
+        let seed = ExtendedSpendingKey::seed_bytes_from_mnemonic(MNEMONIC).unwrap();
+        let network = Network::from_type(NetworkType::Mainnet);
+        let ironwood = IronwoodExtendedSpendingKey::master(&seed)
+            .unwrap()
+            .derive_account(network.coin_type, 0)
+            .unwrap()
+            .to_extended_fvk();
+        (sapling, ironwood)
+    }
+
+    fn stored_address(
+        address: String,
+        address_type: AddressType,
+        address_scope: StoredAddressScope,
+    ) -> StoredAddress {
+        StoredAddress {
+            id: None,
+            key_id: Some(1),
+            account_id: 1,
+            diversifier_index: 7,
+            diversifier_index_88: None,
+            address,
+            address_type,
+            label: None,
+            created_at: 1,
+            color_tag: DbColorTag::None,
+            address_scope,
+        }
+    }
+
+    #[test]
+    fn sapling_ownership_does_not_depend_on_the_display_sequence() {
+        let (sapling_fvk, ironwood_fvk) = viewing_keys();
+        let index_above_u32 = [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        let (_, address) = sapling_fvk
+            .find_address_from_index(index_above_u32)
+            .unwrap();
+        let stored = stored_address(
+            address.encode_for_network(NetworkType::Mainnet),
+            AddressType::Sapling,
+            StoredAddressScope::External,
+        );
+
+        assert!(stored_address_is_owned(
+            &stored,
+            NetworkType::Mainnet,
+            &sapling_fvk,
+            &ironwood_fvk,
+        ));
+    }
+
+    #[test]
+    fn ironwood_ownership_requires_the_stored_scope() {
+        let (sapling_fvk, ironwood_fvk) = viewing_keys();
+        let index = [10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
+        let address = ironwood_fvk
+            .address_at_internal_index(index)
+            .encode_for_network(NetworkType::Mainnet)
+            .unwrap();
+        let mut stored =
+            stored_address(address, AddressType::Ironwood, StoredAddressScope::Internal);
+
+        assert!(stored_address_is_owned(
+            &stored,
+            NetworkType::Mainnet,
+            &sapling_fvk,
+            &ironwood_fvk,
+        ));
+        stored.address_scope = StoredAddressScope::External;
+        assert!(!stored_address_is_owned(
+            &stored,
+            NetworkType::Mainnet,
+            &sapling_fvk,
+            &ironwood_fvk,
+        ));
+    }
+}
+
 #[cfg(test)]
 mod api_regression_tests;
+#[cfg(test)]
+mod spendability_status_regression_tests;
+#[cfg(test)]
+mod watch_only_regression_tests;

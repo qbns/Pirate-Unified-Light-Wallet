@@ -533,13 +533,14 @@ class FfiBridge {
   static Future<String> generateAddressForKey({
     required WalletId walletId,
     required int keyId,
-    required bool useOrchard,
+    bool useOrchard = false,
+    bool useIronwood = false,
   }) async {
     if (kUseFrbBindings) {
       return await api.generateAddressForKey(
         walletId: walletId,
         keyId: keyId,
-        useOrchard: useOrchard,
+        useIronwood: useIronwood || useOrchard,
       );
     }
     throw UnimplementedError('FRB bindings not available');
@@ -549,17 +550,19 @@ class FfiBridge {
     required WalletId walletId,
     String? saplingKey,
     String? orchardKey,
+    String? ironwoodKey,
     String? label,
     required int birthdayHeight,
   }) async {
     if (kUseFrbBindings) {
-      return await api.importSpendingKey(
+      final res = await api.importSpendingKey(
         walletId: walletId,
         saplingKey: saplingKey,
-        orchardKey: orchardKey,
+        ironwoodKey: ironwoodKey ?? orchardKey,
         label: label,
         birthdayHeight: birthdayHeight,
       );
+      return res;
     }
     throw UnimplementedError('FRB bindings not available');
   }
@@ -587,12 +590,17 @@ class FfiBridge {
     throw UnimplementedError('FRB bindings not available');
   }
 
-  /// Export Orchard viewing key from full wallet
-  static Future<String> exportOrchardViewingKey(WalletId id) async {
+  /// Export Ironwood viewing key from full wallet
+  static Future<String> exportIronwoodViewingKey(WalletId id) async {
     if (kUseFrbBindings) {
-      return await api.exportOrchardViewingKey(walletId: id);
+      return await api.exportIronwoodViewingKey(walletId: id);
     }
     throw UnimplementedError('FRB bindings not available');
+  }
+
+  /// Export Orchard viewing key from full wallet (alias for exportIronwoodViewingKey)
+  static Future<String> exportOrchardViewingKey(WalletId id) async {
+    return exportIronwoodViewingKey(id);
   }
 
   /// Import viewing keys to create watch-only wallet
@@ -612,6 +620,7 @@ class FfiBridge {
     required String name,
     String? saplingViewingKey,
     String? orchardViewingKey,
+    String? ironwoodViewingKey,
     required int birthday,
     String? networkType,
     String? endpoint,
@@ -619,14 +628,15 @@ class FfiBridge {
     int? saplingHeight,
     int? orchardHeight,
   }) async {
-    if (saplingViewingKey == null && orchardViewingKey == null) {
+    final effectiveIronwoodKey = ironwoodViewingKey ?? orchardViewingKey;
+    if (saplingViewingKey == null && effectiveIronwoodKey == null) {
       throw ArgumentError('Provide a Sapling or Orchard viewing key.'.tr);
     }
     if (kUseFrbBindings) {
       final walletId = await api.importViewingWallet(
         name: name,
         saplingViewingKey: saplingViewingKey,
-        orchardViewingKey: orchardViewingKey,
+        ironwoodViewingKey: effectiveIronwoodKey,
         birthday: birthday,
         networkType: networkType,
         endpoint: endpoint,
@@ -996,7 +1006,7 @@ class FfiBridge {
   static const String defaultLightdTlsPin = '';
   static const String defaultLightdUrl = 'http://64.23.167.130:9067';
   static const String defaultTestnetLightdUrl = 'http://64.23.167.130:8067';
-  static const String defaultRegtestLightdUrl = 'http://127.0.0.1:9067';
+  static const String defaultRegtestLightdUrl = 'http://127.0.0.1:45467';
 
   static Future<void> setLightdEndpoint({
     required WalletId walletId,
@@ -2461,6 +2471,10 @@ extension SyncStatusExtension on SyncStatus {
         return 'Building witnesses'.tr;
       case SyncStage.verify:
         return 'Syncing chain'.tr;
+      case SyncStage.preparing:
+        return 'Preparing sync'.tr;
+      case SyncStage.treeState:
+        return 'Fetching commitment tree state'.tr;
     }
   }
 
@@ -2496,4 +2510,14 @@ extension NetworkInfoExtension on NetworkInfo {
 extension SyncModeExtension on SyncMode {
   /// Get SyncMode enum values
   static List<SyncMode> get values => SyncMode.values;
+}
+
+/// Compatibility extensions for KeyGroupInfo and KeyExportInfo
+extension KeyGroupInfoCompatibilityExtension on KeyGroupInfo {
+  bool get hasOrchard => hasIronwood;
+}
+
+extension KeyExportInfoCompatibilityExtension on KeyExportInfo {
+  String? get orchardViewingKey => ironwoodViewingKey;
+  String? get orchardSpendingKey => ironwoodSpendingKey;
 }

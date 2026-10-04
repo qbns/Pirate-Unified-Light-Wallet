@@ -1,23 +1,32 @@
 [package]
 name = "pirate-wallet-service"
-version = "0.1.1"
+version = "0.3.8"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["embedded-sapling-params"]
+embedded-sapling-params = ["pirate-core/embedded-sapling-params"]
+# App transport settings belong to Stashi, not the consumer native SDK.
+stashi-transports = ["embedded-tor", "embedded-i2p"]
+embedded-tor = ["pirate-sync-lightd/embedded-tor"]
+embedded-i2p = ["pirate-sync-lightd/embedded-i2p"]
+
 [dependencies]
-pirate-core = { path = "../pirate-core" }
+pirate-core = { path = "../pirate-core", default-features = false }
 pirate-params = { path = "../pirate-params" }
+pirate-net = { path = "../pirate-net", default-features = false }
 pirate-storage-sqlite = { path = "../pirate-storage-sqlite" }
-pirate-sync-lightd = { path = "../pirate-sync-lightd" }
+pirate-sync-lightd = { path = "../pirate-sync-lightd", default-features = false }
 
 anyhow = { workspace = true }
 bech32 = { workspace = true }
 bs58 = { workspace = true }
 chrono = { workspace = true }
 directories = "5.0"
-flutter_rust_bridge = "=2.11.1"
+flutter_rust_bridge.workspace = true
 futures = "0.3"
 hex = { workspace = true }
 lazy_static = "1.5"
@@ -33,6 +42,7 @@ sha2 = "0.10"
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+zeroize = { workspace = true, features = ["std"] }
 zcash_client_backend = { workspace = true }
 zcash_keys = { workspace = true }
 zcash_note_encryption = { workspace = true }
@@ -42,6 +52,10 @@ zcash_transparent = { workspace = true }
 sapling = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 incrementalmerkletree = { workspace = true }
 shardtree = { workspace = true }
 tempfile = { workspace = true }
+
+[build-dependencies]
+chrono = { workspace = true }

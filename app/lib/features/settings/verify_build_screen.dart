@@ -526,8 +526,7 @@ class _VerifyBuildScreenState extends ConsumerState<VerifyBuildScreen> {
 
   Future<List<_ReleaseInfo>> _fetchReleases() async {
     final body = await FfiBridge.fetchExternalText(
-      url:
-          'https://api.github.com/repos/PirateNetwork/Pirate-Unified-Light-Wallet/releases',
+      url: 'https://api.github.com/repos/PirateNetwork/Stashi-Wallet/releases',
       accept: 'application/vnd.github+json',
       userAgent: 'PirateWallet',
     );
@@ -759,7 +758,7 @@ class _VerifyBuildScreenState extends ConsumerState<VerifyBuildScreen> {
         _verificationStatus == ReleaseVerificationStatus.noChecksums;
     final officialReleaseUrl =
         _releaseUrl ??
-        'https://github.com/PirateNetwork/Pirate-Unified-Light-Wallet/releases';
+        'https://github.com/PirateNetwork/Stashi-Wallet/releases';
 
     return _buildSurfaceCard(
       title: 'Official Release Verification'.tr,
@@ -1160,14 +1159,14 @@ class _VerifyBuildScreenState extends ConsumerState<VerifyBuildScreen> {
           title: 'Verification Guide'.tr,
           description: 'Complete documentation on reproducible builds'.tr,
           url:
-              'https://github.com/PirateNetwork/Pirate-Unified-Light-Wallet/blob/main/docs/verify-build.md',
+              'https://github.com/PirateNetwork/Stashi-Wallet/blob/main/docs/verify-build.md',
         ),
         SizedBox(height: PSpacing.sm),
         _buildLinkCard(
           icon: Icons.code,
           title: 'Source Code'.tr,
           description: 'View the full source code on GitHub'.tr,
-          url: 'https://github.com/PirateNetwork/Pirate-Unified-Light-Wallet',
+          url: 'https://github.com/PirateNetwork/Stashi-Wallet',
         ),
         SizedBox(height: PSpacing.sm),
         _buildLinkCard(
@@ -1175,7 +1174,7 @@ class _VerifyBuildScreenState extends ConsumerState<VerifyBuildScreen> {
           title: 'Security Practices'.tr,
           description: 'Learn about our security model'.tr,
           url:
-              'https://github.com/PirateNetwork/Pirate-Unified-Light-Wallet/blob/main/docs/security.md',
+              'https://github.com/PirateNetwork/Stashi-Wallet/blob/main/docs/security.md',
         ),
       ],
     );

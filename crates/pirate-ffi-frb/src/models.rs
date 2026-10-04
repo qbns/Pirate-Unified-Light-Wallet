@@ -24,36 +24,6 @@ pub enum MnemonicLanguage {
     Spanish,
 }
 
-impl From<pirate_core::mnemonic::MnemonicLanguage> for MnemonicLanguage {
-    fn from(value: pirate_core::mnemonic::MnemonicLanguage) -> Self {
-        match value {
-            pirate_core::mnemonic::MnemonicLanguage::English => Self::English,
-            pirate_core::mnemonic::MnemonicLanguage::ChineseSimplified => Self::ChineseSimplified,
-            pirate_core::mnemonic::MnemonicLanguage::ChineseTraditional => Self::ChineseTraditional,
-            pirate_core::mnemonic::MnemonicLanguage::French => Self::French,
-            pirate_core::mnemonic::MnemonicLanguage::Italian => Self::Italian,
-            pirate_core::mnemonic::MnemonicLanguage::Japanese => Self::Japanese,
-            pirate_core::mnemonic::MnemonicLanguage::Korean => Self::Korean,
-            pirate_core::mnemonic::MnemonicLanguage::Spanish => Self::Spanish,
-        }
-    }
-}
-
-impl From<MnemonicLanguage> for pirate_core::mnemonic::MnemonicLanguage {
-    fn from(value: MnemonicLanguage) -> Self {
-        match value {
-            MnemonicLanguage::English => Self::English,
-            MnemonicLanguage::ChineseSimplified => Self::ChineseSimplified,
-            MnemonicLanguage::ChineseTraditional => Self::ChineseTraditional,
-            MnemonicLanguage::French => Self::French,
-            MnemonicLanguage::Italian => Self::Italian,
-            MnemonicLanguage::Japanese => Self::Japanese,
-            MnemonicLanguage::Korean => Self::Korean,
-            MnemonicLanguage::Spanish => Self::Spanish,
-        }
-    }
-}
-
 /// Mnemonic validity and language inspection results.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MnemonicInspection {
@@ -103,7 +73,7 @@ impl WalletMeta {
             network.sapling_activation_height = h;
         }
         if let Some(h) = self.orchard_height {
-            network.orchard_activation_height = Some(h);
+            network.ironwood_activation_height = Some(h);
         }
 
         network
@@ -113,7 +83,7 @@ impl WalletMeta {
 /// Transaction output for send-to-many
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Output {
-    /// Recipient address (Sapling zs1... or Orchard pirate1...)
+    /// Recipient address (Sapling zs1... or Ironwood pirate1...)
     pub addr: String,
     /// Amount in arrrtoshis
     pub amount: u64,
@@ -280,6 +250,10 @@ pub enum SyncStage {
     Witness,
     /// Verifying chain
     Verify,
+    /// Preparing local state and the server connection
+    Preparing,
+    /// Fetching the birthday commitment-tree state
+    TreeState,
 }
 
 /// Sync status with full performance metrics
@@ -308,12 +282,15 @@ pub struct SyncStatus {
 impl SyncStatus {
     /// Check if sync is actively running
     pub fn is_syncing(&self) -> bool {
-        self.local_height < self.target_height && self.target_height > 0
+        matches!(self.stage, SyncStage::Preparing | SyncStage::TreeState)
+            || (self.local_height < self.target_height && self.target_height > 0)
     }
 
     /// Check if sync is complete
     pub fn is_complete(&self) -> bool {
-        self.local_height >= self.target_height && self.target_height > 0
+        !matches!(self.stage, SyncStage::Preparing | SyncStage::TreeState)
+            && self.local_height >= self.target_height
+            && self.target_height > 0
     }
 
     /// Get formatted ETA string
@@ -333,6 +310,8 @@ impl SyncStatus {
             SyncStage::Notes => "Scanning Notes",
             SyncStage::Witness => "Building Witnesses",
             SyncStage::Verify => "Synching Chain",
+            SyncStage::Preparing => "Preparing Sync",
+            SyncStage::TreeState => "Fetching Commitment Tree State",
         }
     }
 }
@@ -400,16 +379,43 @@ pub struct TxInfo {
     pub memo: Option<String>,
     /// Confirmed
     pub confirmed: bool,
+    /// The locally scanned chain passed the transaction's consensus expiry
+    /// height without observing a confirmation.
+    #[serde(default)]
+    pub expired: bool,
+    /// Consensus expiry height for wallet-authored transactions.
+    #[serde(default)]
+    pub expiry_height: Option<u32>,
+}
+
+/// Stable position in transaction history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransactionCursor {
+    /// Block height (None if unconfirmed).
+    pub height: Option<u32>,
+    /// Transaction ID.
+    pub txid: TxId,
+    /// Entry amount, which distinguishes split send/receive entries.
+    pub amount: i64,
+}
+
+/// One cursor-paginated transaction-history response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransactionPage {
+    /// Transactions in newest-first order.
+    pub transactions: Vec<TxInfo>,
+    /// Cursor for the next page, or None when the history is exhausted.
+    pub next_cursor: Option<TransactionCursor>,
 }
 
 /// Payment disclosure generated for one outgoing shielded output/action.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaymentDisclosure {
-    /// Disclosure pool (`sapling` or `orchard`).
+    /// Disclosure pool (`sapling` or `ironwood`).
     pub disclosure_type: String,
     /// Transaction id in display byte order.
     pub txid: TxId,
-    /// Sapling output index or Orchard action index.
+    /// Sapling output index or Ironwood action index.
     pub output_index: u32,
     /// Recipient address revealed by the disclosure.
     pub address: String,
@@ -424,11 +430,11 @@ pub struct PaymentDisclosure {
 /// Result of verifying and decrypting a payment disclosure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaymentDisclosureVerification {
-    /// Disclosure pool (`sapling` or `orchard`).
+    /// Disclosure pool (`sapling` or `ironwood`).
     pub disclosure_type: String,
     /// Transaction id in display byte order.
     pub txid: TxId,
-    /// Sapling output index or Orchard action index.
+    /// Sapling output index or Ironwood action index.
     pub output_index: u32,
     /// Recipient address revealed by the disclosure.
     pub address: String,
@@ -480,6 +486,17 @@ pub struct AddressBalanceInfo {
     pub diversifier_index: u32,
 }
 
+/// User-managed display preferences for a wallet address.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct AddressDisplayPreferenceInfo {
+    /// Address row id.
+    pub address_id: i64,
+    /// Whether the address should sort ahead of other visible addresses.
+    pub is_pinned: bool,
+    /// Whether the address is hidden from the default address-history view.
+    pub is_archived: bool,
+}
+
 /// Key group type for UI
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum KeyTypeInfo {
@@ -500,12 +517,14 @@ pub struct KeyGroupInfo {
     pub label: Option<String>,
     /// Key type
     pub key_type: KeyTypeInfo,
+    /// ZIP-32 account index for seed-derived key groups.
+    pub seed_account_index: Option<u32>,
     /// Whether this key can spend
     pub spendable: bool,
     /// Sapling capability
     pub has_sapling: bool,
-    /// Orchard capability
-    pub has_orchard: bool,
+    /// Ironwood capability
+    pub has_ironwood: bool,
     /// Birthday height for this key
     pub birthday_height: i64,
     /// Created timestamp
@@ -536,12 +555,12 @@ pub struct KeyExportInfo {
     pub key_id: i64,
     /// Sapling viewing key (xFVK) if available
     pub sapling_viewing_key: Option<String>,
-    /// Orchard viewing key if available
-    pub orchard_viewing_key: Option<String>,
+    /// Ironwood viewing key if available
+    pub ironwood_viewing_key: Option<String>,
     /// Sapling spending key if available
     pub sapling_spending_key: Option<String>,
-    /// Orchard spending key if available
-    pub orchard_spending_key: Option<String>,
+    /// Ironwood spending key if available
+    pub ironwood_spending_key: Option<String>,
 }
 
 /// Network information

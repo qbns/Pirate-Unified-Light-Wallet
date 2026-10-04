@@ -103,7 +103,9 @@ class _PInputState extends State<PInput> {
         if (selection.isValid && selection.baseOffset <= newValue.length) {
           _internalController.selection = selection;
         } else {
-          _internalController.selection = TextSelection.collapsed(offset: newValue.length);
+          _internalController.selection = TextSelection.collapsed(
+            offset: newValue.length,
+          );
         }
       }
     }

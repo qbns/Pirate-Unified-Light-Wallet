@@ -2,7 +2,7 @@ use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use pirate_core::keys::{
     ExtendedFullViewingKey as SaplingExtendedFullViewingKey, ExtendedSpendingKey,
-    OrchardExtendedFullViewingKey, OrchardExtendedSpendingKey,
+    IronwoodExtendedFullViewingKey, IronwoodExtendedSpendingKey,
 };
 use pirate_wallet_service::MnemonicLanguage;
 use pirate_wallet_service::{
@@ -26,10 +26,11 @@ enum SyncModeArg {
     Deep,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum AddressPoolArg {
+    Auto,
     Sapling,
-    Orchard,
+    Ironwood,
     Z,
 }
 
@@ -141,7 +142,7 @@ enum Command {
         wallet_id: Option<String>,
         #[arg(long)]
         key_id: Option<i64>,
-        #[arg(value_enum, default_value = "sapling")]
+        #[arg(value_enum, default_value = "auto")]
         pool: AddressPoolArg,
     },
     Seed {
@@ -225,7 +226,7 @@ enum WalletCommand {
         #[arg(long)]
         sapling_viewing_key: Option<String>,
         #[arg(long)]
-        orchard_viewing_key: Option<String>,
+        ironwood_viewing_key: Option<String>,
         #[arg(long)]
         birthday: u32,
     },
@@ -320,7 +321,7 @@ enum PaymentDisclosureCommand {
         txid: String,
         output_index: u32,
     },
-    Orchard {
+    Ironwood {
         #[arg(long)]
         wallet_id: Option<String>,
         txid: String,
@@ -543,14 +544,14 @@ async fn execute_command(service: &WalletService, command: Command) -> Result<Va
             WalletCommand::ImportViewing {
                 name,
                 sapling_viewing_key,
-                orchard_viewing_key,
+                ironwood_viewing_key,
                 birthday,
             } => {
                 service
                     .execute(Req::ImportViewingWallet {
                         name,
                         sapling_viewing_key,
-                        orchard_viewing_key,
+                        ironwood_viewing_key,
                         birthday,
                         network_type_opt: None,
                         endpoint_opt: None,
@@ -739,7 +740,12 @@ async fn execute_command(service: &WalletService, command: Command) -> Result<Va
             SendCommand::Broadcast { signed_json } => {
                 let signed: SignedTx = serde_json::from_str(&signed_json)
                     .map_err(|e| anyhow!("Invalid signed transaction JSON: {}", e))?;
-                service.execute(Req::BroadcastTx { signed }).await
+                service
+                    .execute(Req::BroadcastTx {
+                        wallet_id: None,
+                        signed,
+                    })
+                    .await
             }
         },
         Command::Send {
@@ -772,14 +778,14 @@ async fn execute_command(service: &WalletService, command: Command) -> Result<Va
                     })
                     .await
             }
-            PaymentDisclosureCommand::Orchard {
+            PaymentDisclosureCommand::Ironwood {
                 wallet_id,
                 txid,
                 action_index,
             } => {
                 let wallet_id = resolve_wallet_id(service, wallet_id).await?;
                 service
-                    .execute(Req::ExportOrchardPaymentDisclosure {
+                    .execute(Req::ExportIronwoodPaymentDisclosure {
                         wallet_id,
                         txid,
                         action_index,
@@ -958,13 +964,14 @@ async fn legacy_import(
 ) -> Result<Value> {
     if ExtendedSpendingKey::from_bech32_any(&key).is_ok() {
         let wallet_id = resolve_wallet_id(service, wallet_id).await?;
-        let key_id = pirate_wallet_service::import_spending_key(
+        let key_id = pirate_wallet_service::import_spending_key_async(
             wallet_id.clone(),
             Some(key),
             None,
             None,
             birthday,
-        )?;
+        )
+        .await?;
         if !no_rescan {
             service
                 .execute(WalletServiceRequest::Rescan {
@@ -976,15 +983,16 @@ async fn legacy_import(
         return Ok(json!({ "key_id": key_id }));
     }
 
-    if OrchardExtendedSpendingKey::from_bech32_any(&key).is_ok() {
+    if IronwoodExtendedSpendingKey::from_bech32_any(&key).is_ok() {
         let wallet_id = resolve_wallet_id(service, wallet_id).await?;
-        let key_id = pirate_wallet_service::import_spending_key(
+        let key_id = pirate_wallet_service::import_spending_key_async(
             wallet_id.clone(),
             None,
             Some(key),
             None,
             birthday,
-        )?;
+        )
+        .await?;
         if !no_rescan {
             service
                 .execute(WalletServiceRequest::Rescan {
@@ -1021,7 +1029,7 @@ async fn legacy_import(
         return Ok(json!({ "wallet_id": wallet_id }));
     }
 
-    if OrchardExtendedFullViewingKey::from_bech32_any(&key).is_ok() {
+    if IronwoodExtendedFullViewingKey::from_bech32_any(&key).is_ok() {
         let name =
             name.ok_or_else(|| anyhow!("--name is required when importing a viewing key"))?;
         let wallet_id = pirate_wallet_service::import_viewing_wallet(
@@ -1047,7 +1055,7 @@ async fn legacy_import(
     }
 
     Err(anyhow!(
-        "Key was not recognized as a Sapling/Orchard spending key or viewing key"
+        "Key was not recognized as a Sapling/Ironwood spending key or viewing key"
     ))
 }
 
@@ -1101,23 +1109,45 @@ async fn legacy_new_address(
     pool: AddressPoolArg,
 ) -> Result<Value> {
     let wallet_id = resolve_wallet_id(service, wallet_id).await?;
-    let use_orchard = matches!(pool, AddressPoolArg::Orchard);
-    let pool_label = match pool {
-        AddressPoolArg::Sapling | AddressPoolArg::Z => "z",
-        AddressPoolArg::Orchard => "orchard",
-    };
-
-    let address = if let Some(key_id) = key_id {
-        pirate_wallet_service::generate_address_for_key(wallet_id.clone(), key_id, use_orchard)?
-    } else if matches!(pool, AddressPoolArg::Sapling | AddressPoolArg::Z) {
+    let address = if pool == AddressPoolArg::Auto && key_id.is_none() {
         pirate_wallet_service::next_receive_address(wallet_id.clone())?
     } else {
-        let key_groups = pirate_wallet_service::list_key_groups(wallet_id.clone())?;
-        let group = key_groups
-            .into_iter()
-            .find(|group| group.spendable && group.has_orchard)
-            .ok_or_else(|| anyhow!("No Orchard-capable key group found"))?;
-        pirate_wallet_service::generate_address_for_key(wallet_id.clone(), group.id, true)?
+        let use_ironwood = match pool {
+            AddressPoolArg::Auto => {
+                pirate_wallet_service::current_receive_address(wallet_id.clone())?
+                    .starts_with("pirate")
+            }
+            AddressPoolArg::Sapling | AddressPoolArg::Z => false,
+            AddressPoolArg::Ironwood => true,
+        };
+        let key_id = if let Some(key_id) = key_id {
+            key_id
+        } else {
+            let key_groups = pirate_wallet_service::list_key_groups(wallet_id.clone())?;
+            key_groups
+                .into_iter()
+                .find(|group| {
+                    group.spendable
+                        && if use_ironwood {
+                            group.has_ironwood
+                        } else {
+                            group.has_sapling
+                        }
+                })
+                .map(|group| group.id)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "No {}-capable spendable key group found",
+                        if use_ironwood { "Ironwood" } else { "Sapling" }
+                    )
+                })?
+        };
+        pirate_wallet_service::generate_address_for_key(wallet_id.clone(), key_id, use_ironwood)?
+    };
+    let pool_label = if address.starts_with("pirate") {
+        "ironwood"
+    } else {
+        "z"
     };
 
     Ok(json!({
@@ -1144,7 +1174,10 @@ async fn legacy_send(service: &WalletService, request_json: &str) -> Result<Valu
         .await?;
     let signed: SignedTx = serde_json::from_value(signed)?;
     let txid = service
-        .execute(WalletServiceRequest::BroadcastTx { signed })
+        .execute(WalletServiceRequest::BroadcastTx {
+            wallet_id: None,
+            signed,
+        })
         .await?;
     Ok(json!({ "txid": txid }))
 }
@@ -1268,10 +1301,22 @@ async fn repl(service: &WalletService, format: OutputFormat) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_qortal_txid, sanitize_cli_value, QortalCli, QortalCommand};
+    use super::{
+        format_qortal_txid, sanitize_cli_value, AddressPoolArg, Cli, Command, QortalCli,
+        QortalCommand,
+    };
     use clap::Parser;
     use pirate_wallet_service::{QortalP2shRedeemRequest, QortalP2shSendRequest};
     use serde_json::json;
+
+    #[test]
+    fn legacy_new_address_defaults_to_the_active_pool() {
+        let parsed = Cli::parse_from(["piratewallet-cli", "new"]);
+        match parsed.command {
+            Some(Command::New { pool, .. }) => assert_eq!(pool, AddressPoolArg::Auto),
+            _ => panic!("expected new-address command"),
+        }
+    }
 
     #[test]
     fn qortal_sendp2sh_command_parses_json_arg() {

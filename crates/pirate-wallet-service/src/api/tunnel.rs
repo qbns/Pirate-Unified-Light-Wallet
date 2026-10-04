@@ -1,6 +1,30 @@
 use super::*;
-use pirate_sync_lightd::client::{LightClient, RetryConfig, TransportMode};
+use pirate_sync_lightd::client::{LightClient, LightdInfo, RetryConfig, TransportMode};
 use std::time::Duration;
+
+const MAINNET_SAPLING_ACTIVATION_HEIGHT: u64 = 152_855;
+
+pub(super) fn default_tunnel_mode() -> TunnelMode {
+    if cfg!(feature = "stashi-transports") {
+        TunnelMode::Tor
+    } else {
+        TunnelMode::Direct
+    }
+}
+
+fn node_identity_error(network: Option<NetworkType>, info: &LightdInfo) -> Option<String> {
+    match network {
+        Some(NetworkType::Mainnet)
+            if info.sapling_activation_height != MAINNET_SAPLING_ACTIVATION_HEIGHT =>
+        {
+            Some(format!(
+                "Endpoint reports Sapling activation height {}, expected {} for Pirate mainnet",
+                info.sapling_activation_height, MAINNET_SAPLING_ACTIVATION_HEIGHT
+            ))
+        }
+        _ => None,
+    }
+}
 
 fn parse_tunnel_mode_setting(mode: &str, socks5_url: Option<String>) -> Option<TunnelMode> {
     let normalized = mode.trim().to_lowercase();
@@ -19,6 +43,11 @@ fn parse_tunnel_mode_setting(mode: &str, socks5_url: Option<String>) -> Option<T
 }
 
 pub(super) fn load_registry_tunnel_mode(db: &Database) -> Result<Option<TunnelMode>> {
+    // Consumer SDKs have no app transport preference. Ignore old settings
+    // without rewriting them; Stashi still restores its own persisted mode.
+    if !cfg!(feature = "stashi-transports") {
+        return Ok(Some(TunnelMode::Direct));
+    }
     let mode = get_registry_setting(db, REGISTRY_TUNNEL_MODE_KEY)?;
     let Some(mode_str) = mode else {
         return Ok(None);
@@ -68,6 +97,9 @@ fn tunnel_transport_config_for(mode: &TunnelMode) -> (TransportMode, Option<Stri
 }
 
 pub(super) fn tunnel_transport_config() -> (TransportMode, Option<String>, bool) {
+    if !cfg!(feature = "stashi-transports") {
+        return tunnel_transport_config_for(&TunnelMode::Direct);
+    }
     let tunnel_mode = TUNNEL_MODE.read().clone();
     tunnel_transport_config_for(&tunnel_mode)
 }
@@ -93,8 +125,12 @@ pub(super) fn light_client_config_for_endpoint(
 fn spawn_bootstrap_transport(mode: TunnelMode) {
     let (transport, socks5_url, _) = tunnel_transport_config_for(&mode);
     let task = async move {
-        if let Err(e) = pirate_sync_lightd::bootstrap_transport(transport, socks5_url).await {
-            tracing::warn!("Failed to bootstrap transport: {}", e);
+        match pirate_sync_lightd::bootstrap_transport(transport, socks5_url).await {
+            Err(pirate_sync_lightd::Error::Cancelled) => {
+                tracing::debug!("Skipped bootstrap for superseded transport selection");
+            }
+            Err(e) => tracing::warn!("Failed to bootstrap transport: {}", e),
+            Ok(()) => {}
         }
     };
 
@@ -109,13 +145,12 @@ fn spawn_bootstrap_transport(mode: TunnelMode) {
     }
 }
 
-pub(super) async fn disconnect_active_sync_channels(reason: &'static str) {
-    sync_control::disconnect_foreground_sync_channels(reason).await;
-}
-
-fn spawn_disconnect_active_sync_channels(reason: &'static str) {
+fn spawn_disconnect_active_sync_channels(
+    plan: Vec<sync_control::TransportSyncRestart>,
+    reason: &'static str,
+) {
     let task = async move {
-        disconnect_active_sync_channels(reason).await;
+        sync_control::restart_foreground_sync_channels(plan, reason).await;
     };
 
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -130,8 +165,33 @@ fn spawn_disconnect_active_sync_channels(reason: &'static str) {
 }
 
 pub fn set_tunnel(mode: TunnelMode) -> Result<()> {
-    tracing::info!("Setting tunnel mode: {:?}", mode);
-    *TUNNEL_MODE.write() = mode.clone();
+    if !cfg!(feature = "stashi-transports") {
+        // Older native callers explicitly selected Direct. Keep that request
+        // idempotent without persisting or bootstrapping an app transport.
+        if mode == TunnelMode::Direct {
+            return Ok(());
+        }
+        return Err(anyhow!(
+            "Transport selection is only available in Stashi Wallet"
+        ));
+    }
+    let (transport, socks5_url, _) = tunnel_transport_config_for(&mode);
+    // The SOCKS URL may contain proxy credentials. Log only the transport kind.
+    tracing::info!("Setting tunnel mode: {:?}", transport);
+    let restart_plan = {
+        // Hold the mode lock until the sync layer has recorded this choice.
+        // Otherwise two concurrent calls can publish the mode and the
+        // selected network transport in opposite orders.
+        let mut selected = TUNNEL_MODE.write();
+        let plan = if *selected != mode {
+            sync_control::plan_transport_sync_restart()
+        } else {
+            Vec::new()
+        };
+        pirate_sync_lightd::select_transport(transport, socks5_url)?;
+        *selected = mode.clone();
+        plan
+    };
     // #region agent log
     pirate_core::debug_log::with_locked_file(|file| {
         let ts = std::time::SystemTime::now()
@@ -163,9 +223,12 @@ pub fn set_tunnel(mode: TunnelMode) -> Result<()> {
         *PENDING_TUNNEL_MODE.write() = Some(mode.clone());
     }
     spawn_bootstrap_transport(mode);
-    // Force active sync channels to reconnect on the new transport immediately
-    // instead of waiting for long-lived gRPC streams to churn on their own.
-    spawn_disconnect_active_sync_channels("tunnel_mode_changed");
+    // Selection has already revoked old streams synchronously. Join and
+    // recreate active foreground engines from their durable local height;
+    // never wait behind an engine mutex held by a perpetual tip monitor.
+    if !restart_plan.is_empty() {
+        spawn_disconnect_active_sync_channels(restart_plan, "tunnel_mode_changed");
+    }
     Ok(())
 }
 
@@ -178,6 +241,9 @@ pub fn get_tunnel() -> Result<TunnelMode> {
 }
 
 pub async fn bootstrap_tunnel(mode: TunnelMode) -> Result<()> {
+    if *TUNNEL_MODE.read() != mode {
+        return Err(anyhow!("Transport selection changed before bootstrap"));
+    }
     let (transport, socks5_url, _) = tunnel_transport_config_for(&mode);
     // #region agent log
     pirate_core::debug_log::with_locked_file(|file| {
@@ -236,13 +302,37 @@ pub async fn set_tor_bridge_settings(
     bridge_lines: Vec<String>,
     transport_path: Option<String>,
 ) -> Result<()> {
-    pirate_sync_lightd::client::set_tor_bridge_settings(
-        use_bridges,
-        fallback_to_bridges,
-        transport.clone(),
-        bridge_lines.clone(),
-        transport_path.clone(),
-    )?;
+    let (restart_tor, restart_plan) = {
+        let selected = TUNNEL_MODE.read();
+        let restart_tor = matches!(*selected, TunnelMode::Tor);
+        // Capture active intent before changing settings can invalidate a
+        // client's configuration and cause its task to exit.
+        let generation = pirate_sync_lightd::client::transport_selection_generation();
+        let plan = if restart_tor {
+            sync_control::plan_transport_sync_restart()
+        } else {
+            Vec::new()
+        };
+        pirate_sync_lightd::client::set_tor_bridge_settings(
+            use_bridges,
+            fallback_to_bridges,
+            transport.clone(),
+            bridge_lines.clone(),
+            transport_path.clone(),
+        )?;
+        if restart_tor {
+            pirate_sync_lightd::select_transport(TransportMode::Tor, None)?;
+        }
+        let plan = if pirate_sync_lightd::client::transport_selection_generation() != generation {
+            plan
+        } else {
+            Vec::new()
+        };
+        (restart_tor, plan)
+    };
+    if !restart_plan.is_empty() {
+        spawn_disconnect_active_sync_channels(restart_plan, "tor_bridge_settings_changed");
+    }
 
     // #region agent log
     pirate_core::debug_log::with_locked_file(|file| {
@@ -267,8 +357,7 @@ pub async fn set_tor_bridge_settings(
     });
     // #endregion
 
-    let current = TUNNEL_MODE.read().clone();
-    if matches!(current, TunnelMode::Tor) {
+    if restart_tor {
         pirate_sync_lightd::bootstrap_transport(TransportMode::Tor, None)
             .await
             .map_err(|e| anyhow!("Failed to bootstrap transport: {}", e))?;
@@ -308,6 +397,9 @@ pub async fn get_tor_status() -> Result<String> {
 
 /// Rotate Tor exit circuits for new streams and reconnect sync channels.
 pub async fn rotate_tor_exit() -> Result<()> {
+    // Rotation revokes existing HTTP/2 channels. Preserve active session
+    // intent before awaiting it, not after the old task may have exited.
+    let restart_plan = sync_control::plan_transport_sync_restart();
     pirate_sync_lightd::rotate_tor_exit()
         .await
         .map_err(|e| anyhow!("Failed to rotate Tor exit: {}", e))?;
@@ -327,7 +419,7 @@ pub async fn rotate_tor_exit() -> Result<()> {
     });
     // #endregion
 
-    disconnect_active_sync_channels("tor_exit_rotate").await;
+    sync_control::restart_foreground_sync_channels(restart_plan, "tor_exit_rotate").await;
 
     Ok(())
 }
@@ -398,7 +490,23 @@ pub async fn test_node(
     url: String,
     tls_pin: Option<String>,
 ) -> Result<crate::models::NodeTestResult> {
-    run_on_runtime(move || test_node_inner(url, tls_pin)).await
+    let transport = tunnel_transport_config().0;
+    let timeout = match transport {
+        TransportMode::I2p => Duration::from_secs(55),
+        TransportMode::Tor => Duration::from_secs(40),
+        TransportMode::Socks5 | TransportMode::Direct => Duration::from_secs(20),
+    };
+    run_on_runtime(move || async move {
+        tokio::time::timeout(timeout, test_node_inner(url, tls_pin))
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "Connection test timed out after {} seconds",
+                    timeout.as_secs()
+                )
+            })?
+    })
+    .await
 }
 
 async fn test_node_inner(
@@ -419,25 +527,23 @@ async fn test_node_inner(
     let host = endpoint_config.host.clone();
     let port = endpoint_config.port;
     let tls_enabled = endpoint_config.use_tls;
-    let is_ip_address = host.parse::<std::net::IpAddr>().is_ok();
     let endpoint = endpoint_config.url();
 
     tracing::info!(
-        "test_node: Parsed endpoint URL: {} (TLS: {}, host: {}, port: {}, is_ip: {})",
+        "test_node: Parsed endpoint URL: {} (TLS: {}, host: {}, port: {})",
         endpoint,
         tls_enabled,
         host,
-        port,
-        is_ip_address
+        port
     );
 
-    // Create client config (all data is Send-safe now)
-    // For TLS SNI: If connecting via IP address, we need to use the hostname from the certificate
-    // The certificate is likely issued for lightd1.piratechain.com, not the IP
-    // So we should use the hostname for SNI even when connecting via IP
     let tls_server_name = endpoint::tls_server_name(&endpoint_config);
-    if tls_enabled && is_ip_address {
-        tracing::info!("test_node: Connecting via IP {}, using hostname 'lightd1.piratechain.com' for TLS SNI to match certificate", host);
+    if let Some(server_name) = tls_server_name.as_deref() {
+        tracing::info!(
+            "test_node: Using TLS certificate identity '{}' for {}",
+            server_name,
+            host
+        );
     }
 
     let actual_pin = if tls_enabled {
@@ -535,7 +641,7 @@ async fn test_node_inner(
                         height
                     );
                     // Try to get server info if available
-                    let (server_version, chain_name) =
+                    let (server_version, chain_name, identity_error) =
                         match tokio::time::timeout(info_timeout, client.get_lightd_info()).await {
                             Ok(Ok(info)) => {
                                 tracing::info!(
@@ -543,22 +649,42 @@ async fn test_node_inner(
                                     info.version,
                                     info.chain_name
                                 );
-                                (Some(info.version), Some(info.chain_name))
+                                let identity_error = node_identity_error(
+                                    endpoint::detect_network_from_endpoint(&host, port),
+                                    &info,
+                                );
+                                (Some(info.version), Some(info.chain_name), identity_error)
                             }
                             Ok(Err(e)) => {
                                 tracing::warn!("test_node: Failed to get server info: {}", e);
-                                (None, None)
+                                (None, None, None)
                             }
                             Err(_) => {
                                 tracing::warn!(
                                     "test_node: Timed out fetching server info after {:?}",
                                     info_timeout
                                 );
-                                (None, None)
+                                (None, None, None)
                             }
                         };
 
                     let response_time = start_time.elapsed().as_millis() as u64;
+
+                    if let Some(error_message) = identity_error {
+                        return Ok(crate::models::NodeTestResult {
+                            success: false,
+                            latest_block_height: Some(height),
+                            transport_mode: format!("{:?}", transport),
+                            tls_enabled,
+                            tls_pin_matched,
+                            expected_pin: tls_pin,
+                            actual_pin,
+                            error_message: Some(error_message),
+                            response_time_ms: response_time,
+                            server_version,
+                            chain_name,
+                        });
+                    }
 
                     Ok(crate::models::NodeTestResult {
                         success: true,
@@ -635,7 +761,7 @@ async fn test_node_inner(
                 || cleaned_error.contains("failed to lookup")
                 || cleaned_error.contains("Name or service not known")
             {
-                format!("DNS resolution failed: {}. The hostname '{}' cannot be resolved to an IP address. This may be a DNS configuration issue on your network. Try using a known good host such as 64.23.167.130:9067 or check your DNS settings.", cleaned_error, host)
+                format!("DNS resolution failed: {}. The hostname '{}' cannot be resolved to an IP address. This may be a DNS configuration issue on your network. Try a known endpoint such as lightd1.pirate.black:443 or check your DNS settings.", cleaned_error, host)
             } else if cleaned_error.contains("transport error") {
                 format!("Connection failed: {}. The connection attempt failed before we could query the latest block height. This could be due to DNS resolution failure, TLS/certificate issues, or network connectivity problems. Check your network connection, DNS settings, and endpoint URL.", cleaned_error)
             } else {
@@ -656,5 +782,118 @@ async fn test_node_inner(
                 chain_name: None,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lightd_info(sapling_activation_height: u64) -> LightdInfo {
+        LightdInfo {
+            version: "test".to_string(),
+            vendor: "test".to_string(),
+            chain_name: "main".to_string(),
+            consensus_branch_id: "test".to_string(),
+            block_height: 4_102_415,
+            estimated_height: 4_102_415,
+            sapling_activation_height,
+        }
+    }
+
+    #[test]
+    fn rejects_reachable_server_with_non_mainnet_consensus_metadata() {
+        let error = node_identity_error(Some(NetworkType::Mainnet), &lightd_info(61));
+        assert!(error.is_some_and(|message| message.contains("expected 152855")));
+    }
+
+    #[test]
+    fn accepts_mainnet_consensus_metadata() {
+        assert!(node_identity_error(
+            Some(NetworkType::Mainnet),
+            &lightd_info(MAINNET_SAPLING_ACTIVATION_HEIGHT)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn build_policy_controls_initial_and_restored_transport() {
+        let _guard = GLOBAL_WALLET_STATE_TEST_MUTEX.lock().unwrap();
+        reset_runtime_state_for_storage_switch();
+        assert_eq!(*TUNNEL_MODE.read(), default_tunnel_mode());
+        let storage = tempfile::tempdir().unwrap();
+        configure_wallet_storage(
+            storage.path().to_string_lossy().into_owned(),
+            "transport-policy-test-passphrase".into(),
+        )
+        .unwrap();
+        assert_eq!(*TUNNEL_MODE.read(), default_tunnel_mode());
+        let db = open_wallet_registry().unwrap();
+
+        for saved in [
+            TunnelMode::Tor,
+            TunnelMode::I2p,
+            TunnelMode::Socks5 {
+                url: "socks5h://127.0.0.1:9050".into(),
+            },
+            TunnelMode::Direct,
+        ] {
+            persist_registry_tunnel_mode(&db, &saved).unwrap();
+            let stored_value = get_registry_setting(&db, REGISTRY_TUNNEL_MODE_KEY).unwrap();
+            load_wallet_registry_state(&db).unwrap();
+            let expected = if cfg!(feature = "stashi-transports") {
+                saved.clone()
+            } else {
+                TunnelMode::Direct
+            };
+            assert_eq!(get_tunnel().unwrap(), expected);
+            assert_eq!(
+                tunnel_transport_config(),
+                tunnel_transport_config_for(&expected)
+            );
+            // SDK policy must not rewrite another app's saved preference.
+            assert_eq!(
+                get_registry_setting(&db, REGISTRY_TUNNEL_MODE_KEY).unwrap(),
+                stored_value
+            );
+        }
+        drop(db);
+        reset_runtime_state_for_storage_switch();
+    }
+
+    #[cfg(not(feature = "stashi-transports"))]
+    #[test]
+    fn consumer_sdk_rejects_app_transport_commands_without_mutating_state() {
+        let _guard = GLOBAL_WALLET_STATE_TEST_MUTEX.lock().unwrap();
+        let previous = TUNNEL_MODE.read().clone();
+        let selected = default_tunnel_mode();
+        *TUNNEL_MODE.write() = selected.clone();
+        let pending = PENDING_TUNNEL_MODE.read().clone();
+
+        for mode in [
+            serde_json::json!("Tor"),
+            serde_json::json!("I2p"),
+            serde_json::json!({"Socks5": {"url": "socks5h://127.0.0.1:9050"}}),
+        ] {
+            let response = crate::service::WalletService::new().execute_json(
+                &serde_json::json!({"method": "set_tunnel", "mode": mode}).to_string(),
+                false,
+            );
+            let envelope: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(envelope["ok"], false);
+            assert!(envelope["error"]
+                .as_str()
+                .unwrap()
+                .contains("only available in Stashi Wallet"));
+            assert_eq!(*TUNNEL_MODE.read(), selected);
+            assert_eq!(*PENDING_TUNNEL_MODE.read(), pending);
+        }
+        let response = crate::service::WalletService::new()
+            .execute_json(r#"{"method":"set_tunnel","mode":"Direct"}"#, false);
+        let envelope: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(envelope["ok"], true);
+        assert_eq!(*TUNNEL_MODE.read(), selected);
+        assert_eq!(*PENDING_TUNNEL_MODE.read(), pending);
+        *TUNNEL_MODE.write() = previous;
     }
 }

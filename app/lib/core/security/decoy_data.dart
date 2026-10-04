@@ -396,7 +396,7 @@ class DecoyData {
         keyType: KeyTypeInfo.seed,
         spendable: true,
         hasSapling: true,
-        hasOrchard: true,
+        hasIronwood: true,
         birthdayHeight: 3700000,
         createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000,
       ),
@@ -407,9 +407,9 @@ class DecoyData {
     return KeyExportInfo(
       keyId: keyId,
       saplingViewingKey: saplingViewingKey(),
-      orchardViewingKey: orchardViewingKey(),
+      ironwoodViewingKey: orchardViewingKey(),
       saplingSpendingKey: saplingSpendingKey(),
-      orchardSpendingKey: orchardSpendingKey(),
+      ironwoodSpendingKey: orchardSpendingKey(),
     );
   }
 

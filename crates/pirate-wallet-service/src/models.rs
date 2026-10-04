@@ -127,18 +127,25 @@ pub struct WalletMeta {
     pub birthday_height: u32,
     /// Network type (mainnet, testnet, regtest)
     pub network_type: Option<String>, // Serialized as "mainnet", "testnet", "regtest"
-    /// Optional custom lightwalletd endpoint (host:port)
+    /// Optional custom lightwalletd endpoint (host:port or full URL)
+    #[serde(default)]
     pub endpoint: Option<String>,
     /// Optional Overwinter activation height override
+    #[serde(default)]
     pub overwinter_height: Option<u32>,
     /// Optional Sapling activation height override
+    #[serde(default)]
     pub sapling_height: Option<u32>,
-    /// Optional Orchard activation height override
+    /// Optional Ironwood/Orchard activation height override
+    ///
+    /// Historically named `orchard_height` in the fork API surface; maps onto
+    /// `Network::ironwood_activation_height`.
+    #[serde(default)]
     pub orchard_height: Option<u32>,
 }
 
 impl WalletMeta {
-    /// Convert to pirate_params::Network with overrides applied
+    /// Convert to [`pirate_params::Network`] with activation-height overrides applied.
     pub fn to_network(&self) -> pirate_params::Network {
         let mut network = match self.network_type.as_deref() {
             Some("testnet") => pirate_params::Network::testnet(),
@@ -153,17 +160,64 @@ impl WalletMeta {
             network.sapling_activation_height = h;
         }
         if let Some(h) = self.orchard_height {
-            network.orchard_activation_height = Some(h);
+            // Fork API used `orchard_height`; upstream consensus now models this
+            // as Ironwood (`Nu6_3`) activation.
+            network.ironwood_activation_height = Some(h);
         }
 
         network
     }
 }
 
+#[cfg(test)]
+mod wallet_meta_network_tests {
+    use super::*;
+    use pirate_params::NetworkType;
+
+    #[test]
+    fn to_network_applies_regtest_defaults_and_height_overrides() {
+        let meta = WalletMeta {
+            id: "w1".into(),
+            name: "reg".into(),
+            created_at: 0,
+            watch_only: false,
+            birthday_height: 1,
+            network_type: Some("regtest".into()),
+            endpoint: Some("http://127.0.0.1:45467".into()),
+            overwinter_height: Some(1),
+            sapling_height: Some(1),
+            orchard_height: Some(50),
+        };
+        let network = meta.to_network();
+        assert_eq!(network.network_type, NetworkType::Regtest);
+        assert_eq!(network.overwinter_activation_height, 1);
+        assert_eq!(network.sapling_activation_height, 1);
+        assert_eq!(network.ironwood_activation_height, Some(50));
+    }
+
+    #[test]
+    fn to_network_defaults_to_mainnet_without_network_type() {
+        let meta = WalletMeta {
+            id: "w2".into(),
+            name: "main".into(),
+            created_at: 0,
+            watch_only: false,
+            birthday_height: 1,
+            network_type: None,
+            endpoint: None,
+            overwinter_height: None,
+            sapling_height: None,
+            orchard_height: None,
+        };
+        let network = meta.to_network();
+        assert_eq!(network.network_type, NetworkType::Mainnet);
+    }
+}
+
 /// Transaction output for send-to-many
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Output {
-    /// Recipient address (Sapling zs1... or Orchard pirate1...)
+    /// Recipient address (Sapling zs1... or Ironwood pirate1...)
     #[serde(alias = "address")]
     pub addr: String,
     /// Amount in arrrtoshis
@@ -341,6 +395,10 @@ pub enum SyncStage {
     Witness,
     /// Verifying chain
     Verify,
+    /// Preparing local state and the server connection
+    Preparing,
+    /// Fetching the birthday commitment-tree state
+    TreeState,
 }
 
 /// Sync status with full performance metrics
@@ -369,12 +427,15 @@ pub struct SyncStatus {
 impl SyncStatus {
     /// Check if sync is actively running
     pub fn is_syncing(&self) -> bool {
-        self.local_height < self.target_height && self.target_height > 0
+        matches!(self.stage, SyncStage::Preparing | SyncStage::TreeState)
+            || (self.local_height < self.target_height && self.target_height > 0)
     }
 
     /// Check if sync is complete
     pub fn is_complete(&self) -> bool {
-        self.local_height >= self.target_height && self.target_height > 0
+        !matches!(self.stage, SyncStage::Preparing | SyncStage::TreeState)
+            && self.local_height >= self.target_height
+            && self.target_height > 0
     }
 
     /// Get formatted ETA string
@@ -394,6 +455,8 @@ impl SyncStatus {
             SyncStage::Notes => "Scanning Notes",
             SyncStage::Witness => "Building Witnesses",
             SyncStage::Verify => "Synching Chain",
+            SyncStage::Preparing => "Preparing Sync",
+            SyncStage::TreeState => "Fetching Commitment Tree State",
         }
     }
 }
@@ -417,8 +480,50 @@ pub struct SpendabilityStatus {
     pub reason_code: String,
 }
 
-/// Network tunnel mode
+/// State of the optional wallet-scoped signing credential.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalletSigningStatus {
+    /// Whether spend-capable material has a second wallet-scoped encryption layer.
+    pub protection_enabled: bool,
+    /// Whether the signing key is currently present in process memory.
+    pub unlocked: bool,
+}
+
+/// Point-in-time readiness result for one configured lightwalletd endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndpointHealthDiagnostic {
+    /// Endpoint URL.
+    pub endpoint: String,
+    /// Whether connectivity, compact-cache readiness, and canonical-chain checks passed.
+    pub healthy: bool,
+    /// Whether the validated pool selected this endpoint for requests.
+    pub active: bool,
+    /// Latest block height reported by the endpoint.
+    pub tip_height: Option<u64>,
+    /// End-to-end probe latency in milliseconds.
+    pub latency_ms: Option<u64>,
+    /// Stable diagnostic detail when the endpoint was rejected or unavailable.
+    pub reason: Option<String>,
+}
+
+/// Point-in-time diagnostics for a wallet's configured lightwalletd pool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndpointPoolDiagnostics {
+    /// Wallet whose endpoint policy was inspected.
+    pub wallet_id: WalletId,
+    /// Configured primary endpoint.
+    pub configured_endpoint: String,
+    /// Endpoint selected after readiness and same-chain validation, or `None`
+    /// when no candidate passed the complete probe.
+    pub active_endpoint: Option<String>,
+    /// Whether automatic failover is configured.
+    pub automatic_failover: bool,
+    /// Health result for every configured candidate, including the primary.
+    pub endpoints: Vec<EndpointHealthDiagnostic>,
+}
+
+/// Network tunnel mode
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TunnelMode {
     /// Tor (default)
     Tor,
@@ -452,12 +557,12 @@ pub struct Balance {
 pub struct ShieldedPoolBalances {
     /// Sapling pool balance.
     pub sapling: Balance,
-    /// Orchard pool balance.
-    pub orchard: Balance,
+    /// Ironwood pool balance.
+    pub ironwood: Balance,
 }
 
 /// Transaction info
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TxInfo {
     /// Transaction ID
     pub txid: TxId,
@@ -475,6 +580,72 @@ pub struct TxInfo {
     pub memo: Option<String>,
     /// Confirmed
     pub confirmed: bool,
+    /// The locally scanned chain passed the transaction's consensus expiry
+    /// height without observing a confirmation.
+    #[serde(default)]
+    pub expired: bool,
+    /// Consensus expiry height for wallet-authored transactions.
+    #[serde(default)]
+    pub expiry_height: Option<u32>,
+}
+
+/// Address role associated with an incoming deposit.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DepositAddressScope {
+    /// Address issued for external receives.
+    External,
+    /// Address reserved for wallet-internal change.
+    Internal,
+    /// The historical note could not be matched to address metadata.
+    Unknown,
+}
+
+/// One canonical incoming shielded output attributed to its receiving address.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AddressedDeposit {
+    /// Transaction ID.
+    pub txid: TxId,
+    /// Shielded pool containing this output.
+    pub pool: ShieldedAddressType,
+    /// Output or action index within the shielded pool.
+    pub output_index: u32,
+    /// The wallet address this deposit was sent to.
+    pub address: String,
+    /// Whether the address is external, internal change, or unknown historically.
+    pub address_scope: DepositAddressScope,
+    /// Block height (None if unconfirmed).
+    pub height: Option<u32>,
+    /// Stored block timestamp when available.
+    pub timestamp: Option<i64>,
+    /// Deposit value.
+    #[serde(with = "amount_json::u64")]
+    pub value: u64,
+    /// Confirmations at the wallet's locally validated height.
+    pub confirmations: u32,
+    /// Whether the output has at least one local confirmation.
+    pub confirmed: bool,
+}
+
+/// Stable position in transaction history.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransactionCursor {
+    /// Block height (None if unconfirmed).
+    pub height: Option<u32>,
+    /// Transaction ID.
+    pub txid: TxId,
+    /// Entry amount, which distinguishes split send/receive entries.
+    #[serde(with = "amount_json::i64")]
+    pub amount: i64,
+}
+
+/// One cursor-paginated transaction-history response.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransactionPage {
+    /// Transactions in newest-first order.
+    pub transactions: Vec<TxInfo>,
+    /// Cursor for the next page, or None when the history is exhausted.
+    pub next_cursor: Option<TransactionCursor>,
 }
 
 /// One recipient entry in Qortal's transaction-history schema.
@@ -512,6 +683,46 @@ pub struct QortalTransaction {
     /// Present only for unconfirmed transactions, matching the legacy schema.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unconfirmed: Option<bool>,
+}
+
+/// Opt-in history response that retains rows whose outgoing metadata is incomplete.
+/// Legacy `list` deliberately does not return this schema.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QortalPartialHistory {
+    pub transactions: Vec<QortalPartialTransaction>,
+}
+
+/// Partial-history consumers must distinguish null totals from zero and must
+/// never present the explicitly estimated fields as verified amounts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QortalPartialTransaction {
+    pub txid: TxId,
+    pub block_height: u32,
+    pub datetime: i64,
+    pub unconfirmed: bool,
+    pub has_outgoing: bool,
+    /// Established non-internal outgoing total, or null when unknown.
+    #[serde(with = "amount_json::opt_u64")]
+    pub outgoing_value: Option<u64>,
+    /// Default-fee estimate for attributed confirmed history only.
+    #[serde(with = "amount_json::opt_u64")]
+    pub outgoing_value_estimate: Option<u64>,
+    /// Persisted or raw-transaction fee, or null. Incoming does not imply zero.
+    #[serde(with = "amount_json::opt_u64")]
+    pub fee: Option<u64>,
+    /// Conventional fee assumption; custom fees and dust additions can differ.
+    #[serde(with = "amount_json::opt_u64")]
+    pub fee_estimate: Option<u64>,
+    pub incoming_metadata: Vec<QortalTxMetadata>,
+    pub incoming_metadata_change: Vec<QortalTxMetadata>,
+    /// Known recovered recipients or locally established unknown-recipient values.
+    /// This vector is not a total when metadata_complete is false.
+    pub outgoing_metadata: Vec<QortalTxMetadata>,
+    pub outgoing_metadata_change: Vec<QortalTxMetadata>,
+    /// Whether outgoing metadata accounts for an established outgoing total.
+    pub metadata_complete: bool,
+    /// Transaction-scoped diagnostic, without exposing native/backend error text.
+    pub metadata_error: Option<String>,
 }
 
 /// Qortal-compatible synchronization progress.
@@ -557,7 +768,7 @@ pub struct QortalSyncStatus {
 pub struct NoteInfo {
     /// Note row id.
     pub id: Option<i64>,
-    /// Sapling or Orchard.
+    /// Sapling or Ironwood.
     pub note_type: String,
     /// Value in arrrtoshis.
     #[serde(with = "amount_json::i64")]
@@ -583,8 +794,8 @@ pub struct NoteInfo {
 pub enum ShieldedAddressType {
     /// Sapling shielded address (`zs...`)
     Sapling,
-    /// Orchard shielded address (`pirate1...`)
-    Orchard,
+    /// Ironwood shielded address (`pirate1...`)
+    Ironwood,
 }
 
 /// Address validation result for SDK consumers.
@@ -611,9 +822,9 @@ pub struct ConsensusBranchValidation {
     pub has_server_branch: bool,
     /// Whether the SDK could derive a branch id.
     pub has_sdk_branch: bool,
-    /// Whether the server appears newer than the SDK.
+    /// Legacy compatibility field; always false because branch ids are opaque.
     pub is_server_newer: bool,
-    /// Whether the SDK appears newer than the server.
+    /// Legacy compatibility field; always false because branch ids are opaque.
     pub is_sdk_newer: bool,
     /// Human-readable mismatch message.
     pub error_message: Option<String>,
@@ -624,7 +835,7 @@ pub struct ConsensusBranchValidation {
 pub struct TransactionRecipient {
     /// Recipient address.
     pub address: String,
-    /// Output pool name (`sapling` or `orchard`).
+    /// Output pool name (`sapling` or `ironwood`).
     pub pool: String,
     /// Output value in arrrtoshis.
     #[serde(with = "amount_json::u64")]
@@ -663,11 +874,11 @@ pub struct TransactionDetails {
 /// Payment disclosure generated for one outgoing shielded output/action.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaymentDisclosure {
-    /// Disclosure pool (`sapling` or `orchard`).
+    /// Disclosure pool (`sapling` or `ironwood`).
     pub disclosure_type: String,
     /// Transaction id in display byte order.
     pub txid: TxId,
-    /// Sapling output index or Orchard action index.
+    /// Sapling output index or Ironwood action index.
     pub output_index: u32,
     /// Recipient address revealed by the disclosure.
     pub address: String,
@@ -683,11 +894,11 @@ pub struct PaymentDisclosure {
 /// Result of verifying and decrypting a payment disclosure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaymentDisclosureVerification {
-    /// Disclosure pool (`sapling` or `orchard`).
+    /// Disclosure pool (`sapling` or `ironwood`).
     pub disclosure_type: String,
     /// Transaction id in display byte order.
     pub txid: TxId,
-    /// Sapling output index or Orchard action index.
+    /// Sapling output index or Ironwood action index.
     pub output_index: u32,
     /// Recipient address revealed by the disclosure.
     pub address: String,
@@ -743,6 +954,17 @@ pub struct AddressBalanceInfo {
     pub diversifier_index: u32,
 }
 
+/// User-managed display preferences for a wallet address.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct AddressDisplayPreferenceInfo {
+    /// Address row id.
+    pub address_id: i64,
+    /// Whether the address should sort ahead of other visible addresses.
+    pub is_pinned: bool,
+    /// Whether the address is hidden from the default address-history view.
+    pub is_archived: bool,
+}
+
 /// Key group type for UI
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum KeyTypeInfo {
@@ -763,12 +985,14 @@ pub struct KeyGroupInfo {
     pub label: Option<String>,
     /// Key type
     pub key_type: KeyTypeInfo,
+    /// ZIP-32 account index for seed-derived key groups.
+    pub seed_account_index: Option<u32>,
     /// Whether this key can spend
     pub spendable: bool,
     /// Sapling capability
     pub has_sapling: bool,
-    /// Orchard capability
-    pub has_orchard: bool,
+    /// Ironwood capability
+    pub has_ironwood: bool,
     /// Birthday height for this key
     pub birthday_height: i64,
     /// Created timestamp
@@ -799,12 +1023,48 @@ pub struct KeyExportInfo {
     pub key_id: i64,
     /// Sapling viewing key (xFVK) if available
     pub sapling_viewing_key: Option<String>,
-    /// Orchard viewing key if available
-    pub orchard_viewing_key: Option<String>,
+    /// Ironwood viewing key if available
+    pub ironwood_viewing_key: Option<String>,
     /// Sapling spending key if available
     pub sapling_spending_key: Option<String>,
-    /// Orchard spending key if available
-    pub orchard_spending_key: Option<String>,
+    /// Ironwood spending key if available
+    pub ironwood_spending_key: Option<String>,
+}
+
+/// Shielded pool for a verified spending-key import.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifiedSpendingKeyPool {
+    /// Sapling shielded pool.
+    Sapling,
+    /// Ironwood shielded pool.
+    Ironwood,
+}
+
+/// Non-secret result of importing a spending key after address verification.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifiedSpendingKeyImport {
+    /// Existing or newly-created key group id.
+    pub key_id: i64,
+    /// Shielded pool controlled by the imported key.
+    pub pool: VerifiedSpendingKeyPool,
+    /// Canonical verified receive address.
+    pub address: String,
+    /// Legacy sequential address metadata supplied by the integration.
+    ///
+    /// Ownership is verified from the address and full viewing key directly.
+    pub address_index: u32,
+    /// Earliest birthday retained for the key group.
+    pub birthday_height: u32,
+    /// Whether this request matched an already-imported key.
+    pub already_imported: bool,
+    /// Whether the wallet still requires a full rescan.
+    pub rescan_required: bool,
+    /// Earliest durable replay height across all pending verified-key imports.
+    ///
+    /// `None` means no verified-key replay is pending; a different full-rescan
+    /// reason can still leave `rescan_required` set.
+    pub required_rescan_from_height: Option<u32>,
 }
 
 /// Network information

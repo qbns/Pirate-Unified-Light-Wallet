@@ -18,9 +18,9 @@ use std::time::Duration;
 
 #[test]
 fn test_default_endpoint_constants() {
-    assert_eq!(DEFAULT_LIGHTD_HOST, "64.23.167.130");
-    assert_eq!(DEFAULT_LIGHTD_PORT, 9067);
-    assert_eq!(DEFAULT_LIGHTD_URL, "http://64.23.167.130:9067");
+    assert_eq!(DEFAULT_LIGHTD_HOST, "lightd1.pirate.black");
+    assert_eq!(DEFAULT_LIGHTD_PORT, 443);
+    assert_eq!(DEFAULT_LIGHTD_URL, "https://lightd1.pirate.black:443");
 }
 
 #[test]
@@ -29,7 +29,11 @@ fn test_light_client_config_defaults() {
 
     assert_eq!(config.endpoint, DEFAULT_LIGHTD_URL);
     assert_eq!(config.transport, TransportMode::Tor);
-    assert!(!config.tls.enabled);
+    assert!(config.tls.enabled);
+    assert_eq!(
+        config.tls.server_name.as_deref(),
+        Some("lightd1.pirate.black")
+    );
     assert_eq!(config.tls.spki_pin, None);
     assert_eq!(config.retry.max_attempts, 5);
 }
@@ -248,6 +252,46 @@ mod live_tests {
         assert!(!client.is_connected());
     }
 
+    /// Test a public-CA TLS lightwalletd endpoint.
+    #[tokio::test]
+    #[ignore = "Requires PIRATE_TEST_TLS_LIGHTD_URL and live network"]
+    async fn test_live_tls_connect() {
+        let endpoint = std::env::var("PIRATE_TEST_TLS_LIGHTD_URL")
+            .expect("set PIRATE_TEST_TLS_LIGHTD_URL to an https:// lightwalletd endpoint");
+        assert!(endpoint.starts_with("https://"));
+
+        let mut config = LightClientConfig::direct(&endpoint);
+        if let Ok(pin) = std::env::var("PIRATE_TEST_TLS_SPKI_PIN") {
+            config = config.with_spki_pin(&pin);
+        }
+        let client = LightClient::with_config(config);
+        client.connect().await.expect("Failed to establish TLS");
+        let height = client
+            .get_latest_block()
+            .await
+            .expect("Failed to query TLS lightwalletd");
+
+        assert!(height > 0);
+    }
+
+    /// Ensure a valid public certificate cannot bypass an incorrect SPKI pin.
+    #[tokio::test]
+    #[ignore = "Requires PIRATE_TEST_TLS_LIGHTD_URL and live network"]
+    async fn test_live_tls_rejects_wrong_spki_pin() {
+        let endpoint = std::env::var("PIRATE_TEST_TLS_LIGHTD_URL")
+            .expect("set PIRATE_TEST_TLS_LIGHTD_URL to an https:// lightwalletd endpoint");
+        let mut config = LightClientConfig::direct(&endpoint)
+            .with_spki_pin("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        config.retry.max_attempts = 1;
+
+        let error = LightClient::with_config(config)
+            .connect()
+            .await
+            .expect_err("an incorrect SPKI pin must reject the endpoint");
+
+        assert!(error.to_string().contains("SPKI pin mismatch"));
+    }
+
     /// Test getting latest block from live server
     #[tokio::test]
     #[ignore = "Requires live network"]
@@ -266,6 +310,31 @@ mod live_tests {
         assert!(height > 1_000_000, "Height {} too low for mainnet", height);
 
         println!("✓ Latest block height: {}", height);
+    }
+
+    /// Verify that the default endpoint can provide the historical frontier
+    /// required to bootstrap an arbitrary-height wallet rescan.
+    #[tokio::test]
+    #[ignore = "Requires live network"]
+    async fn test_live_get_historical_tree_state() {
+        let config = LightClientConfig::direct(DEFAULT_LIGHTD_URL);
+        let client = LightClient::with_config(config);
+        let height = std::env::var("PIRATE_TEST_TREE_STATE_HEIGHT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(2_399_999);
+
+        client.connect().await.expect("Failed to connect");
+        let state = client
+            .get_tree_state(height)
+            .await
+            .expect("Failed to get historical tree state");
+
+        assert_eq!(state.height, height);
+        assert!(
+            !state.sapling_frontier.is_empty() || !state.sapling_tree.is_empty(),
+            "Historical Sapling frontier is empty"
+        );
     }
 
     /// Test streaming compact blocks from live server
@@ -317,8 +386,8 @@ mod live_tests {
             .expect("Failed to get latest");
 
         // Request 50 blocks in batches of 20
-        let start = (latest - 50) as u64;
-        let end = (latest - 1) as u64;
+        let start = latest - 50;
+        let end = latest - 1;
 
         let blocks = client
             .get_block_range_batched(start, end, 20)
@@ -420,5 +489,76 @@ mod live_tests {
         );
 
         println!("✓ Connection failed as expected after {:?}", elapsed);
+    }
+
+    /// Test connecting to local regtest lightwalletd and validating consensus
+    #[tokio::test]
+    async fn test_live_regtest_connectivity_and_consensus() {
+        use pirate_params::NetworkType;
+        use pirate_sync_lightd::check_consensus_branch;
+
+        let endpoint = std::env::var("PIRATE_REGTEST_LIGHTD_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:45467".to_string());
+        let config = LightClientConfig::direct(&endpoint);
+        let client = LightClient::with_config(config);
+
+        if let Err(e) = client.connect().await {
+            panic!(
+                "Failed to connect to local regtest lightd at {}: {}",
+                endpoint, e
+            );
+        }
+
+        let info = client.get_lightd_info().await.expect("Failed to get info");
+        println!("✓ Local regtest lightd info:");
+        println!("  Vendor: {}", info.vendor);
+        println!("  Version: {}", info.version);
+        println!("  Chain: {}", info.chain_name);
+        println!("  Height: {}", info.block_height);
+        println!("  Consensus branch ID: {}", info.consensus_branch_id);
+
+        assert!(info.block_height > 0);
+        assert!(!info.consensus_branch_id.is_empty());
+
+        // Validate consensus branch check for regtest
+        let check = check_consensus_branch(
+            NetworkType::Regtest,
+            info.block_height,
+            &info.consensus_branch_id,
+        )
+        .expect("check_consensus_branch should succeed");
+
+        assert!(
+            check.is_valid(),
+            "Regtest consensus branch must be accepted"
+        );
+        assert!(check.require_match().is_ok());
+
+        // Test fetching the latest block
+        let latest = client
+            .get_latest_block()
+            .await
+            .expect("Failed to get latest block");
+        assert_eq!(latest, info.block_height);
+
+        // Test fetching a block
+        let block = client
+            .get_block(latest as u32)
+            .await
+            .expect("Failed to get block");
+        assert_eq!(block.height, latest);
+        assert_eq!(block.hash.len(), 32);
+
+        // Test fetching small block range
+        let start = latest.saturating_sub(5).max(1);
+        let blocks = client
+            .get_block_range_batched(start, latest, 10)
+            .await
+            .expect("Failed to get block range");
+        assert!(!blocks.is_empty());
+        println!(
+            "✓ Successfully fetched {} compact blocks from regtest",
+            blocks.len()
+        );
     }
 }

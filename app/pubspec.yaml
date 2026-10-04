@@ -1,5 +1,5 @@
 name: pirate_wallet
-description: Pirate Unified Wallet - Privacy-first ARRR wallet
+description: Stashi Wallet - Privacy-first ARRR wallet
 publish_to: 'none'
 version: 1.0.6+6
 
@@ -21,7 +21,7 @@ dependencies:
   flutter_localizations:
     sdk: flutter
   flutter_riverpod: ^3.3.2
-  flutter_rust_bridge: ^2.11.1
+  flutter_rust_bridge: 2.13.0
   flutter_secure_storage: ^10.3.1
   flutter_web_plugins:
     sdk: flutter

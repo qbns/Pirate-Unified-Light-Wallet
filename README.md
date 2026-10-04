@@ -1,7 +1,7 @@
-Pirate Unified Wallet
+Stashi Wallet
 =====================
 
-Pirate Unified Wallet is a cross-platform Pirate Chain wallet with a Flutter user interface and a Rust core. The repository includes the application, the Rust wallet and sync crates, build scripts, and the project-owned documentation used for release and verification work.
+Stashi Wallet is a cross-platform Pirate Chain wallet with a Flutter user interface and a Rust core. The repository includes the application, the Rust wallet and sync crates, build scripts, and the project-owned documentation used for release and verification work.
 
 This repository is under active development. Before distributing builds, review the release notes, the security notes, and the verification instructions in `docs/`.
 
@@ -139,6 +139,35 @@ Platform-specific requirements:
   - Xcode
   - CocoaPods
   - Apple signing configuration for signed IPA export
+
+Linux desktop development
+-------------------------
+
+On Debian or Ubuntu, install the Linux desktop dependencies before running a
+desktop build:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y \
+  clang cmake ninja-build pkg-config protobuf-compiler \
+  libgtk-3-dev libsecret-1-dev liblzma-dev \
+  build-essential
+```
+
+After installing the common toolchain requirements above, enable Linux desktop
+support and verify the environment:
+
+```bash
+flutter config --enable-linux-desktop
+make bootstrap
+make frb
+make run:desktop
+```
+
+`make bootstrap-check` reports missing dependencies. If it reports that Clang
+cannot compile a basic C++ program but GCC can, run `cd app && flutter clean`
+once before building so CMake discards a cached Clang compiler. The Make
+targets then use GCC for Linux builds.
 
 Getting started
 ---------------

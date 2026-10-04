@@ -1,16 +1,13 @@
 use super::*;
 
 fn extract_orchard_anchor_from_raw_tx(raw_tx_bytes: &[u8]) -> Option<[u8; 32]> {
-    let tx = Transaction::read(raw_tx_bytes, BranchId::Nu5)
-        .or_else(|_| Transaction::read(raw_tx_bytes, BranchId::Canopy))
-        .ok()?;
-    tx.orchard_bundle().map(|bundle| bundle.anchor().to_bytes())
+    let tx = read_pirate_transaction(raw_tx_bytes).ok()?;
+    tx.ironwood_bundle()
+        .map(|bundle| bundle.anchor().to_bytes())
 }
 
 fn extract_sapling_anchor_from_raw_tx(raw_tx_bytes: &[u8]) -> Option<[u8; 32]> {
-    let tx = Transaction::read(raw_tx_bytes, BranchId::Nu5)
-        .or_else(|_| Transaction::read(raw_tx_bytes, BranchId::Canopy))
-        .ok()?;
+    let tx = read_pirate_transaction(raw_tx_bytes).ok()?;
     let bundle = tx.sapling_bundle()?;
     bundle
         .shielded_spends()
@@ -53,7 +50,7 @@ fn parse_sapling_root_from_tree_state(
 pub(super) fn parse_orchard_root_from_tree_state(
     tree_state: &pirate_sync_lightd::client::TreeState,
 ) -> Option<[u8; 32]> {
-    let encoded = tree_state.orchard_tree.trim();
+    let encoded = tree_state.ironwood_tree.trim();
     if encoded.is_empty() {
         return None;
     }
@@ -88,7 +85,7 @@ pub(super) struct SpendSelectionAnchors {
     pub(super) target_height: u64,
     pub(super) conservative_anchor_height: u64,
     pub(super) sapling_anchor_height: u64,
-    pub(super) orchard_anchor_height: u64,
+    pub(super) ironwood_anchor_height: u64,
 }
 
 fn compute_spend_selection_anchors(
@@ -106,7 +103,7 @@ fn compute_spend_selection_anchors(
         target_height: anchors.target_height,
         conservative_anchor_height: anchors.conservative_anchor_height.max(1),
         sapling_anchor_height: anchors.sapling_anchor_height.max(1),
-        orchard_anchor_height: anchors.orchard_anchor_height.max(1),
+        ironwood_anchor_height: anchors.ironwood_anchor_height.max(1),
     })
 }
 
@@ -117,7 +114,7 @@ fn load_selectable_notes_for_send(
     key_ids_filter: Option<Vec<i64>>,
     address_ids_filter: Option<Vec<i64>>,
 ) -> Result<Vec<pirate_core::selection::SelectableNote>> {
-    if anchors.sapling_anchor_height == anchors.orchard_anchor_height {
+    if anchors.sapling_anchor_height == anchors.ironwood_anchor_height {
         return Ok(repo.get_unspent_selectable_notes_at_anchor_filtered(
             account_id,
             anchors.conservative_anchor_height,
@@ -146,12 +143,12 @@ fn load_selectable_notes_for_send(
     }
     for note in repo.get_unspent_selectable_notes_at_anchor_filtered(
         account_id,
-        anchors.orchard_anchor_height,
+        anchors.ironwood_anchor_height,
         SPENDABILITY_MIN_CONFIRMATIONS,
         key_ids_filter,
         address_ids_filter,
     )? {
-        if note.note_type != pirate_core::selection::NoteType::Orchard {
+        if note.note_type != pirate_core::selection::NoteType::Ironwood {
             continue;
         }
         let key = (note.txid.clone(), note.output_index, 1u8);
@@ -267,50 +264,60 @@ pub(super) fn auto_select_spend_key_id_for_amount(
     required_total: u64,
     anchors: SpendSelectionAnchors,
 ) -> Result<Option<i64>> {
-    let spendable_keys = repo
-        .get_account_keys(account_id)?
-        .into_iter()
-        .filter(|key| key.spendable && key.sapling_extsk.is_some())
-        .filter_map(|key| key.id)
-        .collect::<HashSet<_>>();
+    let account_keys = repo.get_account_keys(account_id)?;
+    let selectable_notes = load_selectable_notes_for_send(repo, account_id, anchors, None, None)?;
+    Ok(choose_auto_spend_key_id_for_amount(
+        &account_keys,
+        &selectable_notes,
+        required_total,
+    ))
+}
 
-    if spendable_keys.is_empty() {
-        return Ok(None);
+fn account_key_can_spend_note(
+    key: &AccountKey,
+    note: &pirate_core::selection::SelectableNote,
+) -> bool {
+    if !key.spendable {
+        return false;
     }
 
+    match note.note_type {
+        pirate_core::selection::NoteType::Sapling => key.sapling_extsk.is_some(),
+        pirate_core::selection::NoteType::Ironwood => key.orchard_extsk.is_some(),
+    }
+}
+
+pub(super) fn choose_auto_spend_key_id_for_amount(
+    account_keys: &[AccountKey],
+    selectable_notes: &[pirate_core::selection::SelectableNote],
+    required_total: u64,
+) -> Option<i64> {
+    let spendable_keys = account_keys
+        .iter()
+        .filter_map(|key| key.id.map(|key_id| (key_id, key)))
+        .collect::<HashMap<_, _>>();
     let mut totals_by_key = HashMap::<i64, u64>::new();
-    for key_id in spendable_keys {
-        let notes =
-            load_selectable_notes_for_send(repo, account_id, anchors, Some(vec![key_id]), None)?;
-        let total = notes
-            .iter()
-            .fold(0u64, |acc, note| acc.saturating_add(note.value));
-        if total > 0 {
-            totals_by_key.insert(key_id, total);
-        }
-    }
 
-    if totals_by_key.is_empty() {
-        return Ok(None);
+    for note in selectable_notes {
+        let Some(key_id) = note.key_id else {
+            continue;
+        };
+        let Some(key) = spendable_keys.get(&key_id) else {
+            continue;
+        };
+        if !account_key_can_spend_note(key, note) {
+            continue;
+        }
+        let total = totals_by_key.entry(key_id).or_insert(0);
+        *total = total.saturating_add(note.value);
     }
 
     let mut qualifying = totals_by_key
-        .iter()
-        .filter_map(|(key_id, total)| {
-            if *total >= required_total {
-                Some((*key_id, *total))
-            } else {
-                None
-            }
-        })
+        .into_iter()
+        .filter(|(_, total)| *total >= required_total)
         .collect::<Vec<_>>();
-
-    if qualifying.is_empty() {
-        return Ok(None);
-    }
-
     qualifying.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    Ok(Some(qualifying[0].0))
+    qualifying.first().map(|(key_id, _)| *key_id)
 }
 
 pub(super) fn note_balances_by_key_id(
@@ -407,6 +414,7 @@ const PENDING_SIGN_CONTEXT_MAX_ENTRIES: usize = 128;
 const BUILD_AND_SIGN_TIMEOUT_BASE_SECS: u64 = 5 * 60;
 const BUILD_AND_SIGN_TIMEOUT_PER_INPUT_SECS: u64 = 15;
 const BUILD_AND_SIGN_TIMEOUT_MAX_SECS: u64 = 30 * 60;
+pub(super) const TRANSACTION_EXPIRY_BLOCKS: u32 = 40;
 
 #[derive(Debug)]
 struct PendingSignContext {
@@ -496,12 +504,15 @@ fn build_and_sign_timeout(num_inputs: u32) -> std::time::Duration {
     std::time::Duration::from_secs(timeout_secs)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct BroadcastContext {
     wallet_id: WalletId,
     account_id: i64,
     spent_nullifiers: Vec<Vec<u8>>,
+    sent_amount: u64,
+    fee: u64,
     change_amount: u64,
+    expiry_height: u32,
     created_at_ms: u64,
 }
 
@@ -569,7 +580,6 @@ pub(super) fn add_pending_change(wallet_id: &WalletId, txid: &str, change_amount
     });
 }
 
-#[cfg(test)]
 pub(super) fn clear_pending_changes(wallet_id: &WalletId) {
     PENDING_CHANGES.write().remove(wallet_id);
 }
@@ -627,6 +637,30 @@ fn take_broadcast_context(txid: &str) -> Option<BroadcastContext> {
     BROADCAST_CONTEXTS.write().remove(txid)
 }
 
+fn broadcast_context_wallet(txid: &str) -> Option<WalletId> {
+    BROADCAST_CONTEXTS
+        .read()
+        .get(txid)
+        .map(|context| context.wallet_id.clone())
+}
+
+fn resolve_broadcast_wallet(
+    requested_wallet: Option<WalletId>,
+    origin_wallet: Option<WalletId>,
+    active_wallet: Option<WalletId>,
+) -> Result<WalletId> {
+    match (requested_wallet, origin_wallet) {
+        (Some(requested), Some(origin)) if requested != origin => Err(anyhow!(
+            "Signed transaction belongs to wallet {}, not {}",
+            origin,
+            requested
+        )),
+        (Some(requested), _) => Ok(requested),
+        (None, Some(origin)) => Ok(origin),
+        (None, None) => active_wallet.ok_or_else(|| anyhow!("No active wallet")),
+    }
+}
+
 fn build_tx_internal(
     wallet_id: WalletId,
     outputs: Vec<Output>,
@@ -668,14 +702,14 @@ fn build_tx_internal(
 
         if !is_orchard && !is_sapling {
             return Err(anyhow!(
-                "Invalid address at output {}: must be Sapling (zs1...) or Orchard (pirate1...) address",
+                "Invalid address at output {}: must be a Sapling (zs1...) or Ironwood (pirate1...) address",
                 i + 1
             ));
         }
 
         if is_orchard {
-            OrchardPaymentAddress::decode_any_network(&output.addr)
-                .map_err(|e| anyhow!("Invalid Orchard address at output {}: {}", i + 1, e))?;
+            IronwoodPaymentAddress::decode_any_network(&output.addr)
+                .map_err(|e| anyhow!("Invalid Ironwood address at output {}: {}", i + 1, e))?;
         } else {
             PaymentAddress::decode_any_network(&output.addr)
                 .map_err(|e| anyhow!("Invalid Sapling address at output {}: {}", i + 1, e))?;
@@ -742,15 +776,20 @@ fn build_tx_internal(
         address_ids_filter.as_deref(),
     )?;
     let mut effective_key_ids_filter = key_ids_filter.clone();
+    let mut auto_selectable_notes = None;
     if key_ids_filter.is_none() && address_ids_filter.is_none() {
+        // Choose and build from one stable note snapshot. This also avoids one
+        // full database scan per key group when Auto is selected.
+        let account_keys = repo.get_account_keys(secret.account_id)?;
+        let selectable_notes =
+            load_selectable_notes_for_send(&repo, secret.account_id, anchors, None, None)?;
         let auto_key_id = match resolved_key_id {
             Some(key_id) => Some(key_id),
-            None => auto_select_spend_key_id_for_amount(
-                &repo,
-                secret.account_id,
+            None => choose_auto_spend_key_id_for_amount(
+                &account_keys,
+                &selectable_notes,
                 required_total,
-                anchors,
-            )?,
+            ),
         };
 
         if let Some(key_id) = auto_key_id {
@@ -762,15 +801,35 @@ fn build_tx_internal(
                 required_total
             );
         }
+
+        auto_selectable_notes = Some(match auto_key_id {
+            Some(key_id) => {
+                let selected_key = account_keys
+                    .iter()
+                    .find(|key| key.id == Some(key_id))
+                    .ok_or_else(|| anyhow!("Auto-selected key group not found"))?;
+                selectable_notes
+                    .into_iter()
+                    .filter(|note| {
+                        note.key_id == Some(key_id)
+                            && account_key_can_spend_note(selected_key, note)
+                    })
+                    .collect()
+            }
+            None => selectable_notes,
+        });
     }
 
-    let selectable_notes_raw = load_selectable_notes_for_send(
-        &repo,
-        secret.account_id,
-        anchors,
-        effective_key_ids_filter.clone(),
-        address_ids_filter.clone(),
-    )?;
+    let selectable_notes_raw = match auto_selectable_notes {
+        Some(notes) => notes,
+        None => load_selectable_notes_for_send(
+            &repo,
+            secret.account_id,
+            anchors,
+            effective_key_ids_filter.clone(),
+            address_ids_filter.clone(),
+        )?,
+    };
     let selectable_notes = selectable_notes_raw;
     let available_balance: u64 = selectable_notes.iter().map(|note| note.value).sum();
     let eligible_note_count = selectable_notes
@@ -826,6 +885,12 @@ fn build_tx_internal(
     }
 
     if required_total > available_balance {
+        pirate_core::debug_log::append_line_fmt(format_args!(
+            r#"{{"id":"log_build_tx_rejected","timestamp":{},"message":"Transaction preparation rejected","data":{{"reason_code":"INSUFFICIENT_SELECTABLE_FUNDS","selectable_notes":{},"anchor_height":{}}}}}"#,
+            chrono::Utc::now().timestamp_millis(),
+            selectable_notes.len(),
+            anchor_height,
+        ));
         return Err(anyhow!(
             "Insufficient funds: need {} arrrtoshis, have {} arrrtoshis",
             required_total,
@@ -874,7 +939,7 @@ fn build_tx_internal(
     let sync_storage = pirate_storage_sqlite::SyncStateStorage::new(&db);
     let sync_state = sync_storage.load_sync_state()?;
     let current_height = sync_state.local_height as u32;
-    let expiry_height = current_height.saturating_add(40);
+    let expiry_height = current_height.saturating_add(TRANSACTION_EXPIRY_BLOCKS);
 
     let pending = PendingTx {
         id: uuid::Uuid::new_v4().to_string(),
@@ -950,12 +1015,12 @@ pub(super) fn build_consolidation_tx(
     target_address: String,
     fee_opt: Option<u64>,
 ) -> Result<PendingTx> {
-    let (_db, repo) = open_wallet_db_for(&wallet_id)?;
+    let (db, repo) = open_wallet_db_for(&wallet_id)?;
     let _spendability = sync_control::require_spendability_ready_with_sync_trigger(&wallet_id)?;
     let secret = repo
         .get_wallet_secret(&wallet_id)?
         .ok_or_else(|| anyhow!("No wallet secret found for {}", wallet_id))?;
-    let anchors = compute_spend_selection_anchors(&_db, secret.account_id)?;
+    let anchors = compute_spend_selection_anchors(&db, secret.account_id)?;
     let selectable_notes_raw = load_selectable_notes_for_send(
         &repo,
         secret.account_id,
@@ -1003,12 +1068,12 @@ pub(super) fn build_sweep_tx(
     key_ids_filter: Option<Vec<i64>>,
     address_ids_filter: Option<Vec<i64>>,
 ) -> Result<PendingTx> {
-    let (_db, repo) = open_wallet_db_for(&wallet_id)?;
+    let (db, repo) = open_wallet_db_for(&wallet_id)?;
     let _spendability = sync_control::require_spendability_ready_with_sync_trigger(&wallet_id)?;
     let secret = repo
         .get_wallet_secret(&wallet_id)?
         .ok_or_else(|| anyhow!("No wallet secret found for {}", wallet_id))?;
-    let anchors = compute_spend_selection_anchors(&_db, secret.account_id)?;
+    let anchors = compute_spend_selection_anchors(&db, secret.account_id)?;
 
     let key_ids_filter = normalize_filter_ids(key_ids_filter);
     let address_ids_filter = normalize_filter_ids(address_ids_filter);
@@ -1071,6 +1136,10 @@ fn sign_tx_internal(
     key_ids_filter: Option<Vec<i64>>,
     address_ids_filter: Option<Vec<i64>>,
 ) -> Result<SignedTx> {
+    require_wallet_signing_session(&wallet_id)?;
+    // External-parameter SDKs must be ready before consuming the pending
+    // selection context or starting any signing work. This never downloads.
+    pirate_core::try_sapling_prover()?;
     tracing::info!(
         "Signing transaction {} for wallet {}",
         pending.id,
@@ -1126,7 +1195,7 @@ fn sign_tx_internal(
     }
 
     log_step("open_db_start", "");
-    let (_db, repo) = open_wallet_db_for(&wallet_id).map_err(|e| {
+    let (db, repo) = open_wallet_db_for(&wallet_id).map_err(|e| {
         log_step("open_db_error", &format!("{:?}", e));
         e
     })?;
@@ -1145,9 +1214,9 @@ fn sign_tx_internal(
         .checked_add(pending.fee)
         .ok_or_else(|| anyhow!("Amount + fee overflow"))?;
     let spendability = sync_control::require_spendability_ready_with_sync_trigger(&wallet_id)?;
-    let anchors = compute_spend_selection_anchors(&_db, secret.account_id)?;
+    let anchors = compute_spend_selection_anchors(&db, secret.account_id)?;
     let anchor_height = anchors.conservative_anchor_height;
-    let orchard_anchor_height = anchors.orchard_anchor_height;
+    let ironwood_anchor_height = anchors.ironwood_anchor_height;
     log_step(
         "spendability_status",
         &format!(
@@ -1220,7 +1289,7 @@ fn sign_tx_internal(
 
     let mut account_keys_by_id: HashMap<i64, AccountKey> = HashMap::new();
     let mut sapling_spend_keys_by_id: HashMap<i64, ExtendedSpendingKey> = HashMap::new();
-    let mut orchard_spend_keys_by_id: HashMap<i64, OrchardExtendedSpendingKey> = HashMap::new();
+    let mut orchard_spend_keys_by_id: HashMap<i64, IronwoodExtendedSpendingKey> = HashMap::new();
     if let Ok(account_keys) = repo.get_account_keys(secret.account_id) {
         for key in account_keys {
             if !key.spendable {
@@ -1236,7 +1305,7 @@ fn sign_tx_internal(
                 }
             }
             if let Some(bytes) = key.orchard_extsk.as_ref() {
-                if let Ok(parsed) = OrchardExtendedSpendingKey::from_bytes(bytes) {
+                if let Ok(parsed) = IronwoodExtendedSpendingKey::from_bytes(bytes) {
                     orchard_spend_keys_by_id.insert(key_id, parsed);
                 }
             }
@@ -1340,16 +1409,16 @@ fn sign_tx_internal(
 
     let orchard_extsk_opt = orchard_extsk_bytes
         .as_ref()
-        .and_then(|bytes| OrchardExtendedSpendingKey::from_bytes(bytes).ok());
+        .and_then(|bytes| IronwoodExtendedSpendingKey::from_bytes(bytes).ok());
 
     if signing_key_id.is_some()
         && orchard_extsk_opt.is_none()
         && selectable_notes
             .iter()
-            .any(|note| note.note_type == pirate_core::selection::NoteType::Orchard)
+            .any(|note| note.note_type == pirate_core::selection::NoteType::Ironwood)
     {
         log_step("orchard_extsk_missing", "");
-        return Err(anyhow!("Orchard spending key missing for this key group"));
+        return Err(anyhow!("Ironwood spending key missing for this key group"));
     }
 
     let eligible_note_count = selectable_notes
@@ -1369,10 +1438,22 @@ fn sign_tx_internal(
     }
 
     let wallet_meta = get_wallet_meta(&wallet_id)?;
-    let network = wallet_meta.to_network();
-    let network_type = network.network_type;
+    let network_type_str = wallet_meta.network_type.as_deref().unwrap_or("mainnet");
+    let network_type = match network_type_str {
+        "testnet" => NetworkType::Testnet,
+        "regtest" => NetworkType::Regtest,
+        _ => NetworkType::Mainnet,
+    };
+    let sync_state = pirate_storage_sqlite::SyncStateStorage::new(&db).load_sync_state()?;
+    let ironwood_activation_height = Network::from_type(network_type)
+        .ironwood_activation_height
+        .or(sync_state.ironwood_activation_height);
 
-    let mut builder = pirate_core::shielded_builder::ShieldedBuilder::from_network(network.clone());
+    let mut builder =
+        pirate_core::shielded_builder::ShieldedBuilder::with_network_and_ironwood_activation_height(
+            network_type,
+            ironwood_activation_height,
+        );
     builder.with_fee_per_action(pending.fee);
     if auto_consolidation_extra_limit > 0 {
         builder.with_auto_consolidation_extra_limit(auto_consolidation_extra_limit);
@@ -1392,9 +1473,9 @@ fn sign_tx_internal(
 
         if is_orchard {
             has_orchard_output = true;
-            let addr = OrchardPaymentAddress::decode_any_network(&out.addr)
-                .map_err(|e| anyhow!("Invalid Orchard address {}: {}", out.addr, e))?;
-            builder.add_orchard_output(addr.inner, out.amount, memo)?;
+            let addr = IronwoodPaymentAddress::decode_any_network(&out.addr)
+                .map_err(|e| anyhow!("Invalid Ironwood address {}: {}", out.addr, e))?;
+            builder.add_ironwood_output(addr.inner, out.amount, memo)?;
         } else {
             let addr = PaymentAddress::decode_any_network(&out.addr)
                 .map_err(|e| anyhow!("Invalid Sapling address {}: {}", out.addr, e))?;
@@ -1413,7 +1494,7 @@ fn sign_tx_internal(
             total_selected = total_selected
                 .checked_add(note.value)
                 .ok_or_else(|| anyhow!("Value overflow"))?;
-            if note.note_type == pirate_core::selection::NoteType::Orchard {
+            if note.note_type == pirate_core::selection::NoteType::Ironwood {
                 has_orchard_spends = true;
             }
             continue;
@@ -1428,7 +1509,7 @@ fn sign_tx_internal(
                 .checked_add(note.value)
                 .ok_or_else(|| anyhow!("Value overflow"))?;
             extra_selected += 1;
-            if note.note_type == pirate_core::selection::NoteType::Orchard {
+            if note.note_type == pirate_core::selection::NoteType::Ironwood {
                 has_orchard_spends = true;
             }
         }
@@ -1445,7 +1526,11 @@ fn sign_tx_internal(
     let target_height = u32::try_from(target_height_u64)
         .map_err(|_| anyhow!("Target height {} exceeds u32 range", target_height_u64))?;
     let use_sapling_internal_change = !use_orchard_change
-        && pirate_core::sapling_internal_change_active(&network, target_height_u64);
+        && pirate_core::sapling_internal_change_active_with_resolved_height(
+            network_type,
+            target_height_u64,
+            ironwood_activation_height,
+        );
     log_step(
         "load_sync_state_ok",
         &format!(
@@ -1463,18 +1548,18 @@ fn sign_tx_internal(
         log_step("orchard_anchor_fetch_start", "outputs_only");
 
         let anchor_opt = repo
-            .resolve_orchard_anchor_from_db_state(orchard_anchor_height)
-            .map_err(|e| anyhow!("Failed to resolve Orchard anchor from DB state: {}", e))?;
+            .resolve_orchard_anchor_from_db_state(ironwood_anchor_height)
+            .map_err(|e| anyhow!("Failed to resolve Ironwood anchor from DB state: {}", e))?;
 
         if anchor_opt.is_some() {
             log_step(
                 "orchard_anchor_fetch_ok",
-                &format!("anchor_height<={}", orchard_anchor_height),
+                &format!("anchor_height<={}", ironwood_anchor_height),
             );
         } else {
             log_step("orchard_anchor_sync_required", "missing_db_anchor_state");
             return Err(anyhow!(
-                "Sync required: Orchard anchor is not available locally yet. Let wallet sync complete, then retry."
+                "Sync required: Ironwood anchor is not available locally yet. Let wallet sync complete, then retry."
             ));
         }
 
@@ -1485,8 +1570,8 @@ fn sign_tx_internal(
 
     let selected_orchard_anchor_hex = selectable_notes
         .iter()
-        .find(|note| note.note_type == pirate_core::selection::NoteType::Orchard)
-        .and_then(|note| note.orchard_anchor)
+        .find(|note| note.note_type == pirate_core::selection::NoteType::Ironwood)
+        .and_then(|note| note.ironwood_anchor)
         .map(|anchor| anchor.to_bytes());
     log_step(
         "orchard_anchor_selected",
@@ -1513,21 +1598,29 @@ fn sign_tx_internal(
     if pending.change >= CHANGE_DUST_THRESHOLD
         && (use_orchard_change || use_sapling_internal_change)
     {
-        let (change_addr, address_type) = if use_orchard_change {
+        let (change_addr, address_type, diversifier_index_88) = if use_orchard_change {
             let orchard_extsk = orchard_extsk_opt
                 .as_ref()
-                .ok_or_else(|| anyhow!("Orchard spending key required for Orchard change"))?;
+                .ok_or_else(|| anyhow!("Ironwood spending key required for Ironwood change"))?;
             let orchard_fvk = orchard_extsk.to_extended_fvk();
             let addr = orchard_fvk
                 .address_at_internal(change_diversifier_index)
                 .encode_for_network(network_type)?;
-            (addr, AddressType::Orchard)
+            let mut index = [0u8; 11];
+            index[..4].copy_from_slice(&change_diversifier_index.to_le_bytes());
+            (addr, AddressType::Ironwood, index)
         } else {
-            let addr = extsk
-                .to_internal_fvk()
-                .derive_address(change_diversifier_index)
-                .encode_for_network(network_type);
-            (addr, AddressType::Sapling)
+            let internal_fvk = extsk.to_internal_fvk();
+            let payment_address = internal_fvk.derive_address(change_diversifier_index);
+            let index = internal_fvk
+                .diversifier_index(&payment_address)
+                .map(|(index, _)| index)
+                .ok_or_else(|| anyhow!("Unable to recover Sapling change address index"))?;
+            (
+                payment_address.encode_for_network(network_type),
+                AddressType::Sapling,
+                index,
+            )
         };
 
         let address = pirate_storage_sqlite::Address {
@@ -1535,6 +1628,7 @@ fn sign_tx_internal(
             key_id: Some(change_key_id),
             account_id: secret.account_id,
             diversifier_index: change_diversifier_index,
+            diversifier_index_88: Some(diversifier_index_88),
             address: change_addr,
             address_type,
             label: None,
@@ -1555,7 +1649,7 @@ fn sign_tx_internal(
                         missing_sapling_key_ids.insert(key_id);
                     }
                 }
-                pirate_core::selection::NoteType::Orchard => {
+                pirate_core::selection::NoteType::Ironwood => {
                     if !orchard_spend_keys_by_id.contains_key(&key_id) {
                         missing_orchard_key_ids.insert(key_id);
                     }
@@ -1593,12 +1687,12 @@ fn sign_tx_internal(
             futures::executor::block_on(builder.build_and_sign_multi(
                 pirate_core::shielded_builder::BuildAndSignMultiInputs {
                     default_sapling_spending_key: &extsk,
-                    default_orchard_spending_key: orchard_extsk_opt.as_ref(),
+                    default_ironwood_spending_key: orchard_extsk_opt.as_ref(),
                     sapling_spending_keys_by_id: sapling_spend_keys_by_id,
-                    orchard_spending_keys_by_id: orchard_spend_keys_by_id,
+                    ironwood_spending_keys_by_id: orchard_spend_keys_by_id,
                     available_notes: selectable_notes,
                     target_height,
-                    orchard_anchor: orchard_anchor_opt,
+                    ironwood_anchor: orchard_anchor_opt,
                     change_diversifier_index,
                 },
             ))
@@ -1723,18 +1817,19 @@ fn sign_tx_internal(
         .iter()
         .filter_map(|n| n.nullifier.clone())
         .collect();
-    if !spent_nullifiers.is_empty() {
-        store_broadcast_context(
-            &signed_core.txid.to_string(),
-            BroadcastContext {
-                wallet_id: wallet_id.clone(),
-                account_id: secret.account_id,
-                spent_nullifiers,
-                change_amount: pending.change,
-                created_at_ms: unix_timestamp_millis(),
-            },
-        );
-    }
+    store_broadcast_context(
+        &signed_core.txid.to_string(),
+        BroadcastContext {
+            wallet_id: wallet_id.clone(),
+            account_id: secret.account_id,
+            spent_nullifiers,
+            sent_amount: pending.total_amount,
+            fee: pending.fee,
+            change_amount: pending.change,
+            expiry_height: pending.expiry_height,
+            created_at_ms: unix_timestamp_millis(),
+        },
+    );
 
     Ok(SignedTx {
         txid: signed_core.txid.to_string(),
@@ -1764,7 +1859,88 @@ pub(super) fn sign_tx_filtered(
     sign_tx_internal(wallet_id, pending, key_ids_filter, address_ids_filter)
 }
 
+fn record_accepted_broadcast(signed: &SignedTx) {
+    let Some(ctx) = take_broadcast_context(&signed.txid) else {
+        return;
+    };
+    let txid_bytes: [u8; 32] = {
+        let decoded = hex::decode(&signed.txid).unwrap_or_default();
+        let mut bytes = [0u8; 32];
+        if decoded.len() == 32 {
+            bytes.copy_from_slice(&decoded);
+        }
+        bytes
+    };
+    let Ok((_db, repo)) = open_wallet_db_for(&ctx.wallet_id) else {
+        return;
+    };
+    let entries: Vec<([u8; 32], [u8; 32])> = ctx
+        .spent_nullifiers
+        .iter()
+        .filter_map(|nullifier| {
+            let mut bytes = [0u8; 32];
+            if nullifier.len() == 32 {
+                bytes.copy_from_slice(nullifier);
+                Some((bytes, txid_bytes))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let marked = repo
+        .mark_notes_spent_by_nullifiers_with_txid(ctx.account_id, &entries)
+        .unwrap_or(0);
+    tracing::info!(
+        "Post-broadcast: marked {} notes as spent for tx {}",
+        marked,
+        signed.txid
+    );
+    pirate_core::debug_log::with_locked_file(|file| {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let _ = writeln!(
+            file,
+            r#"{{"id":"log_broadcast_post_mark","timestamp":{},"location":"api.rs:broadcast_tx","message":"post-broadcast note marking","data":{{"txid":"{}","wallet":"{}","nullifiers_submitted":{},"notes_marked":{}}},"sessionId":"debug-session","runId":"run1","hypothesisId":"T"}}"#,
+            ts,
+            signed.txid,
+            ctx.wallet_id,
+            entries.len(),
+            marked
+        );
+    });
+
+    add_pending_change(&ctx.wallet_id, &signed.txid, ctx.change_amount);
+    let broadcast_at = i64::try_from(unix_timestamp_millis() / 1_000).unwrap_or(i64::MAX);
+    if let Err(error) = repo.upsert_outgoing_transaction_intent(
+        ctx.account_id,
+        &signed.txid,
+        ctx.sent_amount,
+        ctx.fee,
+        broadcast_at,
+        ctx.expiry_height,
+    ) {
+        // The transaction is already accepted by the network. Never turn a
+        // local history-write failure into a resend prompt.
+        tracing::error!(
+            "Failed to persist outgoing intent for accepted transaction {}: {}",
+            signed.txid,
+            error
+        );
+    }
+    sync_control::clear_wallet_data_caches(&ctx.wallet_id);
+}
+
 pub(super) async fn broadcast_tx(signed: SignedTx) -> Result<TxId> {
+    broadcast_tx_scoped(None, signed).await
+}
+
+pub(super) async fn broadcast_tx_for_wallet(wallet_id: WalletId, signed: SignedTx) -> Result<TxId> {
+    broadcast_tx_scoped(Some(wallet_id), signed).await
+}
+
+async fn broadcast_tx_scoped(wallet_id: Option<WalletId>, signed: SignedTx) -> Result<TxId> {
     tracing::info!("Broadcasting transaction {}", signed.txid);
     pirate_core::debug_log::with_locked_file(|file| {
         let ts = std::time::SystemTime::now()
@@ -1778,7 +1954,15 @@ pub(super) async fn broadcast_tx(signed: SignedTx) -> Result<TxId> {
         );
     });
 
-    let wallet_id = get_active_wallet()?.ok_or_else(|| anyhow!("No active wallet"))?;
+    let context_wallet = broadcast_context_wallet(&signed.txid);
+    let needs_legacy_fallback = wallet_id.is_none() && context_wallet.is_none();
+    let active_wallet = if needs_legacy_fallback {
+        get_active_wallet()?
+    } else {
+        None
+    };
+    let wallet_id = resolve_broadcast_wallet(wallet_id, context_wallet, active_wallet)?;
+    get_wallet_meta(&wallet_id)?;
 
     let endpoint_config = get_lightd_endpoint_config(wallet_id.clone())?;
     let endpoint_url = endpoint_config.url();
@@ -1811,7 +1995,7 @@ pub(super) async fn broadcast_tx(signed: SignedTx) -> Result<TxId> {
         ));
     }
 
-    let txid_hex = match client.broadcast(signed.raw.clone()).await {
+    let txid_hex = match client.broadcast_redundant(signed.raw.clone()).await {
         Ok(txid_hex) => txid_hex,
         Err(e) => {
             let err_text = format!("{}", e);
@@ -1897,11 +2081,14 @@ pub(super) async fn broadcast_tx(signed: SignedTx) -> Result<TxId> {
                     && orchard_remote.is_some()
                     && tx_orchard_anchor == orchard_remote;
                 let anchor_matches_remote = sapling_matches || orchard_matches;
-                if anchor_matches_remote {
+                let retry_succeeded = if anchor_matches_remote {
                     let retry_client =
                         pirate_sync_lightd::LightClient::with_config(client_config_for_retry);
                     if retry_client.connect().await.is_ok()
-                        && retry_client.broadcast(signed.raw.clone()).await.is_ok()
+                        && retry_client
+                            .broadcast_redundant(signed.raw.clone())
+                            .await
+                            .is_ok()
                     {
                         pirate_core::debug_log::with_locked_file(|file| {
                             let ts = std::time::SystemTime::now()
@@ -1914,36 +2101,45 @@ pub(super) async fn broadcast_tx(signed: SignedTx) -> Result<TxId> {
                                 ts, wallet_id, signed.txid
                             );
                         });
-                        return Ok(signed.txid);
+                        true
+                    } else {
+                        false
                     }
-                }
+                } else {
+                    false
+                };
 
-                if let Ok((db, _repo)) = open_wallet_db_for(&wallet_id) {
-                    let spendability_storage = SpendabilityStateStorage::new(&db);
-                    if let Err(queue_err) = spendability_storage.queue_repair_range(
-                        repair_from,
-                        repair_to_exclusive.max(repair_from.saturating_add(1)),
-                        SPENDABILITY_REASON_ERR_WITNESS_REPAIR_QUEUED,
-                    ) {
-                        tracing::warn!(
-                            "Failed to queue unknown-anchor repair for {} ({}..{}): {}",
-                            wallet_id,
+                if retry_succeeded {
+                    record_accepted_broadcast(&signed);
+                    return Ok(signed.txid);
+                } else {
+                    if let Ok((db, _repo)) = open_wallet_db_for(&wallet_id) {
+                        let spendability_storage = SpendabilityStateStorage::new(&db);
+                        if let Err(queue_err) = spendability_storage.queue_repair_range(
                             repair_from,
-                            repair_to_exclusive,
-                            queue_err
-                        );
+                            repair_to_exclusive.max(repair_from.saturating_add(1)),
+                            SPENDABILITY_REASON_ERR_WITNESS_REPAIR_QUEUED,
+                        ) {
+                            tracing::warn!(
+                                "Failed to queue unknown-anchor repair for {} ({}..{}): {}",
+                                wallet_id,
+                                repair_from,
+                                repair_to_exclusive,
+                                queue_err
+                            );
+                        }
                     }
+
+                    sync_control::maybe_trigger_compact_sync(wallet_id.clone());
+
+                    return Err(anyhow!(
+                        "{}: Node rejected transaction with unknown anchor. Witness repair was queued; let sync finalize and retry.",
+                        SPENDABILITY_REASON_ERR_WITNESS_REPAIR_QUEUED
+                    ));
                 }
-
-                sync_control::maybe_trigger_compact_sync(wallet_id.clone());
-
-                return Err(anyhow!(
-                    "{}: Node rejected transaction with unknown anchor. Witness repair was queued; let sync finalize and retry.",
-                    SPENDABILITY_REASON_ERR_WITNESS_REPAIR_QUEUED
-                ));
             }
 
-            return Err(anyhow!("Broadcast failed on {}: {}", endpoint_url, e));
+            return Err(anyhow!("Broadcast failed: {}", e));
         }
     };
 
@@ -1965,58 +2161,41 @@ pub(super) async fn broadcast_tx(signed: SignedTx) -> Result<TxId> {
         );
     });
 
-    if let Some(ctx) = take_broadcast_context(&signed.txid) {
-        let txid_bytes: [u8; 32] = {
-            let decoded = hex::decode(&signed.txid).unwrap_or_default();
-            let mut arr = [0u8; 32];
-            if decoded.len() == 32 {
-                arr.copy_from_slice(&decoded);
-            }
-            arr
-        };
-        if let Ok((db, repo)) = open_wallet_db_for(&ctx.wallet_id) {
-            let entries: Vec<([u8; 32], [u8; 32])> = ctx
-                .spent_nullifiers
-                .iter()
-                .filter_map(|nf| {
-                    let mut arr = [0u8; 32];
-                    if nf.len() == 32 {
-                        arr.copy_from_slice(nf);
-                        Some((arr, txid_bytes))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            let marked = repo
-                .mark_notes_spent_by_nullifiers_with_txid(ctx.account_id, &entries)
-                .unwrap_or(0);
-            tracing::info!(
-                "Post-broadcast: marked {} notes as spent for tx {}",
-                marked,
-                signed.txid
-            );
-            pirate_core::debug_log::with_locked_file(|file| {
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis();
-                let _ = writeln!(
-                    file,
-                    r#"{{"id":"log_broadcast_post_mark","timestamp":{},"location":"api.rs:broadcast_tx","message":"post-broadcast note marking","data":{{"txid":"{}","wallet":"{}","nullifiers_submitted":{},"notes_marked":{}}},"sessionId":"debug-session","runId":"run1","hypothesisId":"T"}}"#,
-                    ts,
-                    signed.txid,
-                    ctx.wallet_id,
-                    entries.len(),
-                    marked
-                );
-            });
-
-            add_pending_change(&ctx.wallet_id, &signed.txid, ctx.change_amount);
-
-            let _ = db;
-        }
-    }
+    record_accepted_broadcast(&signed);
 
     Ok(signed.txid)
+}
+
+#[cfg(test)]
+mod broadcast_scope_tests {
+    use super::resolve_broadcast_wallet;
+
+    #[test]
+    fn explicit_wallet_rejects_a_different_signing_origin() {
+        let error = resolve_broadcast_wallet(
+            Some("wallet-b".to_string()),
+            Some("wallet-a".to_string()),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("belongs to wallet wallet-a"));
+    }
+
+    #[test]
+    fn signing_origin_wins_over_the_legacy_active_wallet() {
+        let selected = resolve_broadcast_wallet(
+            None,
+            Some("wallet-a".to_string()),
+            Some("wallet-b".to_string()),
+        )
+        .unwrap();
+        assert_eq!(selected, "wallet-a");
+    }
+
+    #[test]
+    fn legacy_broadcast_falls_back_only_without_scope_or_origin() {
+        let selected =
+            resolve_broadcast_wallet(None, None, Some("wallet-active".to_string())).unwrap();
+        assert_eq!(selected, "wallet-active");
+    }
 }

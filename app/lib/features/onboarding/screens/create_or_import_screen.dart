@@ -141,8 +141,9 @@ class _CreateOrImportScreenState extends ConsumerState<CreateOrImportScreen> {
       if (text.isEmpty) continue;
       final value = int.tryParse(text);
       if (value == null || value < 1) {
-        return '{field} height must be a positive integer.'
-            .trArgs({'field': entry.key});
+        return '{field} height must be a positive integer.'.trArgs({
+          'field': entry.key,
+        });
       }
       switch (entry.key) {
         case 'Overwinter':
@@ -277,7 +278,7 @@ class _CreateOrImportScreenState extends ConsumerState<CreateOrImportScreen> {
                     controller: _endpointController,
                     label: 'Lightwalletd Endpoint'.tr,
                     hint: onboardingState.network == PirateNetwork.regtest
-                        ? '127.0.0.1:9067'
+                        ? '127.0.0.1:45467'
                         : '127.0.0.1:8067',
                     onChanged: (value) {
                       final endpoint = value.trim();
@@ -295,7 +296,9 @@ class _CreateOrImportScreenState extends ConsumerState<CreateOrImportScreen> {
                       Expanded(
                         child: PInput(
                           label: 'Overwinter Height'.tr,
-                          hint: '207500',
+                          hint: onboardingState.network == PirateNetwork.regtest
+                              ? '1'
+                              : '61',
                           controller: _overwinterController,
                           keyboardType: TextInputType.number,
                           onChanged: (_) => _saveHeights(),
@@ -305,7 +308,9 @@ class _CreateOrImportScreenState extends ConsumerState<CreateOrImportScreen> {
                       Expanded(
                         child: PInput(
                           label: 'Sapling Height'.tr,
-                          hint: '280000',
+                          hint: onboardingState.network == PirateNetwork.regtest
+                              ? '1'
+                              : '61',
                           controller: _saplingController,
                           keyboardType: TextInputType.number,
                           onChanged: (_) => _saveHeights(),
@@ -316,7 +321,9 @@ class _CreateOrImportScreenState extends ConsumerState<CreateOrImportScreen> {
                   const SizedBox(height: AppSpacing.md),
                   PInput(
                     label: 'Orchard Height'.tr,
-                    hint: '61',
+                    hint: onboardingState.network == PirateNetwork.regtest
+                        ? '200'
+                        : '297',
                     controller: _orchardController,
                     keyboardType: TextInputType.number,
                     onChanged: (_) => _saveHeights(),

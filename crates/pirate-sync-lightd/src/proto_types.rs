@@ -68,7 +68,7 @@ pub struct CompactTx {
     #[prost(message, repeated, tag = "5")]
     pub outputs: Vec<CompactSaplingOutput>,
     #[prost(message, repeated, tag = "6")]
-    pub actions: Vec<CompactOrchardAction>,
+    pub actions: Vec<CompactIronwoodAction>,
 }
 
 /// Compact Sapling spend (nullifier only).
@@ -90,10 +90,10 @@ pub struct CompactSaplingOutput {
     pub ciphertext: Vec<u8>,
 }
 
-/// Compact Orchard action for trial decryption.
+/// Compact Ironwood action for trial decryption.
 /// Contains nullifier, commitment, ephemeral key, and ciphertexts.
 #[derive(Clone, PartialEq, Message)]
-pub struct CompactOrchardAction {
+pub struct CompactIronwoodAction {
     #[prost(bytes = "vec", tag = "1")]
     pub nullifier: Vec<u8>,
     #[prost(bytes = "vec", tag = "2")]
@@ -195,7 +195,7 @@ pub struct LightdInfo {
     pub zcashd_subversion: String,
 }
 
-/// Tree state for Sapling and Orchard note commitment trees.
+/// Tree state for Sapling and Ironwood note commitment trees.
 #[derive(Clone, PartialEq, Message)]
 pub struct TreeState {
     #[prost(string, tag = "1")]
@@ -211,15 +211,18 @@ pub struct TreeState {
     #[prost(string, tag = "6")]
     pub sapling_frontier: String,
     #[prost(string, tag = "7")]
-    pub orchard_tree: String,
+    pub ironwood_tree: String,
 }
 
-/// Shielded pool selector for subtree-root RPCs.
+/// Shielded pool selector using the standard wire values.
+///
+/// Pirate does not use the Orchard pool, but its value remains reserved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Enumeration)]
 #[repr(i32)]
 pub enum ShieldedProtocol {
     Sapling = 0,
     Orchard = 1,
+    Ironwood = 2,
 }
 
 /// Request subtree roots starting from a given subtree index.
@@ -437,11 +440,10 @@ pub mod compact_tx_streamer_client {
             self.inner.unary(req, path, codec).await
         }
 
-        /// Get tree state (Sapling and Orchard anchors) at a specific block height.
+        /// Get tree state (Sapling and Ironwood anchors) at a specific block height.
         ///
         /// If BlockID.height is 0, returns latest tree state.
-        /// Returns TreeState with saplingTree and orchardTree (hex-encoded strings).
-        /// Uses legacy z_gettreestatelegacy RPC for backward compatibility.
+        /// Returns TreeState with saplingTree and ironwoodTree (hex-encoded strings).
         pub async fn get_tree_state(
             &mut self,
             request: impl tonic::IntoRequest<BlockId>,
@@ -465,7 +467,7 @@ pub mod compact_tx_streamer_client {
         ///
         /// Uses updated z_gettreestate RPC with bridge trees format.
         /// The block can be specified by either height or hash.
-        /// Returns TreeState with saplingTree and orchardTree in bridge tree format.
+        /// Returns TreeState with saplingTree and ironwoodTree in bridge tree format.
         pub async fn get_bridge_tree_state(
             &mut self,
             request: impl tonic::IntoRequest<BlockId>,
@@ -535,6 +537,20 @@ pub mod compact_tx_streamer_client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shielded_protocol_uses_official_wire_values() {
+        assert_eq!(ShieldedProtocol::Sapling as i32, 0);
+        assert_eq!(ShieldedProtocol::Orchard as i32, 1);
+        assert_eq!(ShieldedProtocol::Ironwood as i32, 2);
+
+        let request = GetSubtreeRootsArg {
+            start_index: 0,
+            shielded_protocol: ShieldedProtocol::Ironwood as i32,
+            max_entries: 0,
+        };
+        assert_eq!(request.encode_to_vec(), [0x10, 0x02]);
+    }
 
     #[test]
     fn test_compact_block_encoding() {

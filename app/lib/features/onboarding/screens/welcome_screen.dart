@@ -17,7 +17,7 @@ class WelcomeScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     return PScaffold(
-      title: 'Pirate Unified Wallet',
+      title: 'Stashi Wallet',
       body: LayoutBuilder(
         builder: (context, constraints) {
           final screenWidth = MediaQuery.of(context).size.width;
@@ -75,14 +75,14 @@ class WelcomeScreen extends ConsumerWidget {
                           Icons.shield_outlined,
                           size: logoSize,
                           color: AppColors.accentPrimary,
-                          semanticLabel: 'Pirate Wallet logo'.tr,
+                          semanticLabel: 'Stashi Wallet logo'.tr,
                         ),
                       ),
                       SizedBox(
                         height: isCompactHeight ? AppSpacing.md : AppSpacing.xl,
                       ),
                       Text(
-                        'Pirate Unified Wallet',
+                        'Stashi Wallet',
                         style: titleStyle.copyWith(
                           color: AppColors.textPrimary,
                           height: isMobile ? 1.3 : null,

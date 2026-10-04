@@ -2,11 +2,20 @@
 
 use crate::{Error, Result};
 use rusqlite::Connection;
+use std::sync::Mutex;
 
-const SCHEMA_VERSION: i32 = 31;
+const SCHEMA_VERSION: i32 = 42;
+
+// Wallet activation and UI reads can open separate connections concurrently.
+// Serialize the whole upgrade, including its initial schema-version read:
+// per-migration SQLite transactions alone leave gaps for a stale upgrader.
+static MIGRATION_LOCK: Mutex<()> = Mutex::new(());
 
 /// Run all migrations
 pub fn run_migrations(conn: &Connection) -> Result<()> {
+    let _guard = MIGRATION_LOCK
+        .lock()
+        .map_err(|_| Error::Migration("Database migration lock poisoned".into()))?;
     let current_version = get_schema_version(conn)?;
 
     tracing::debug!(
@@ -123,6 +132,40 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     if current_version < 31 {
         migrate_v31(conn)?;
     }
+    if current_version < 32 {
+        migrate_v32(conn)?;
+    }
+    if current_version < 33 {
+        migrate_v33(conn)?;
+    }
+    if current_version < 34 {
+        migrate_v34(conn)?;
+    }
+    if current_version < 35 {
+        migrate_v35(conn)?;
+    }
+    if current_version < 36 {
+        migrate_v36(conn)?;
+    }
+    if current_version < 37 {
+        migrate_v37(conn)?;
+    }
+    if current_version < 38 {
+        migrate_v38(conn)?;
+    }
+    if current_version < 39 {
+        migrate_v39(conn)?;
+    }
+    if current_version < 40 {
+        migrate_v40(conn)?;
+    }
+
+    if current_version < 41 {
+        migrate_v41(conn)?;
+    }
+    if current_version < 42 {
+        migrate_v42(conn)?;
+    }
 
     // Only set schema version if it changed (to avoid UNIQUE constraint errors)
     let final_version = get_schema_version(conn)?;
@@ -138,17 +181,37 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn migrate_v42(conn: &Connection) -> Result<()> {
+    // Independent of chain height: reorgs change confirmation status, not
+    // the recovery material for an immutable transaction's outputs.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS payment_disclosures (
+            wallet_id TEXT NOT NULL,
+            network TEXT NOT NULL,
+            txid TEXT NOT NULL,
+            payload BLOB NOT NULL,
+            PRIMARY KEY (wallet_id, network, txid)
+        );",
+    )?;
+    Ok(())
+}
+
 fn get_schema_version(conn: &Connection) -> Result<i32> {
-    let result = conn.query_row(
-        "SELECT version FROM schema_version ORDER BY version DESC LIMIT 1",
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version')",
         [],
         |row| row.get(0),
-    );
-
-    match result {
-        Ok(v) => Ok(v),
-        Err(_) => Ok(0),
+    )?;
+    if !exists {
+        return Ok(0);
     }
+    // Busy/corrupt/read errors must never masquerade as a brand-new database
+    // and trigger replay of destructive historical migrations.
+    let version: Option<i32> =
+        conn.query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get(0)
+        })?;
+    Ok(version.unwrap_or(0))
 }
 
 fn set_schema_version(conn: &Connection, version: i32) -> Result<()> {
@@ -595,6 +658,382 @@ fn migrate_v31(conn: &Connection) -> Result<()> {
         let _ = conn.execute_batch("ROLLBACK;");
         return Err(Error::Migration(e.to_string()));
     }
+
+    Ok(())
+}
+
+fn migrate_v32(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        BEGIN IMMEDIATE;
+
+        CREATE TABLE IF NOT EXISTS sapling_tree_retained_checkpoints (
+            checkpoint_id INTEGER PRIMARY KEY
+        );
+        CREATE TABLE IF NOT EXISTS orchard_tree_retained_checkpoints (
+            checkpoint_id INTEGER PRIMARY KEY
+        );
+
+        INSERT INTO migration_state (key, value, updated_at)
+        VALUES ('v32_shardtree_retained_checkpoints', 'completed', datetime('now'))
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at;
+
+        COMMIT;
+        "#,
+    )
+    .map_err(|e| Error::Migration(e.to_string()))?;
+
+    Ok(())
+}
+
+fn migrate_v33(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        BEGIN IMMEDIATE;
+
+        -- Wallet-authored payment intent is not chain-derived state. Keep it
+        -- separate from transactions so a rescan can reconstruct confirmations
+        -- without losing the exact amount the user sent.
+        CREATE TABLE IF NOT EXISTS outgoing_transaction_intents (
+            txid TEXT PRIMARY KEY,
+            account_id BLOB NOT NULL,
+            amount BLOB NOT NULL,
+            fee BLOB NOT NULL,
+            broadcast_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_outgoing_transaction_intents_broadcast_at
+            ON outgoing_transaction_intents(broadcast_at DESC);
+
+        INSERT INTO migration_state (key, value, updated_at)
+        VALUES ('v33_outgoing_transaction_intents', 'completed', datetime('now'))
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at;
+
+        COMMIT;
+        "#,
+    )
+    .map_err(|e| Error::Migration(e.to_string()))?;
+
+    Ok(())
+}
+
+fn migrate_v34(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(sync_state)")?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let alter_sync_state = if columns
+        .iter()
+        .any(|column| column == "ironwood_activation_height")
+    {
+        ""
+    } else {
+        "ALTER TABLE sync_state ADD COLUMN ironwood_activation_height INTEGER;"
+    };
+
+    conn.execute_batch(&format!(
+        r#"
+        BEGIN IMMEDIATE;
+
+        {alter_sync_state}
+
+        INSERT INTO migration_state (key, value, updated_at)
+        VALUES ('v34_ironwood_activation_height', 'completed', datetime('now'))
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at;
+
+        COMMIT;
+        "#
+    ))
+    .map_err(|e| Error::Migration(e.to_string()))?;
+
+    Ok(())
+}
+
+fn migrate_v35(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        BEGIN IMMEDIATE;
+
+        CREATE TABLE IF NOT EXISTS address_display_preferences (
+            address_id INTEGER PRIMARY KEY,
+            is_pinned INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1)),
+            is_archived INTEGER NOT NULL DEFAULT 0 CHECK (is_archived IN (0, 1)),
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(address_id) REFERENCES addresses(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_address_display_preferences_archived_pinned
+            ON address_display_preferences(is_archived, is_pinned);
+
+        INSERT INTO migration_state (key, value, updated_at)
+        VALUES ('v35_address_display_preferences', 'completed', datetime('now'))
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at;
+
+        COMMIT;
+        "#,
+    )
+    .map_err(|e| Error::Migration(e.to_string()))?;
+
+    Ok(())
+}
+
+fn migrate_v36(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        BEGIN IMMEDIATE;
+
+        -- Preserve the ZIP-32 account index and discovery lifecycle for
+        -- Sapling keys derived from a restored seed. Keeping this separate
+        -- from account_keys maintains compatibility with the existing key
+        -- type contract while allowing callers to distinguish these keys
+        -- from explicit imports.
+        CREATE TABLE IF NOT EXISTS seed_derived_account_keys (
+            key_id INTEGER PRIMARY KEY,
+            account_id INTEGER NOT NULL,
+            derivation_index INTEGER NOT NULL CHECK (derivation_index > 0),
+            is_discovery_candidate INTEGER NOT NULL DEFAULT 1
+                CHECK (is_discovery_candidate IN (0, 1)),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(account_id, derivation_index),
+            FOREIGN KEY(key_id) REFERENCES account_keys(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_seed_derived_account_keys_account
+            ON seed_derived_account_keys(account_id, derivation_index);
+        CREATE INDEX IF NOT EXISTS idx_seed_derived_account_keys_candidate
+            ON seed_derived_account_keys(account_id, is_discovery_candidate);
+
+        INSERT INTO migration_state (key, value, updated_at)
+        VALUES ('v36_seed_derived_account_keys', 'completed', datetime('now'))
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at;
+
+        COMMIT;
+        "#,
+    )
+    .map_err(|e| Error::Migration(e.to_string()))?;
+
+    Ok(())
+}
+
+fn migrate_v37(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(spendability_state)")?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let add_rescan_floor = if columns
+        .iter()
+        .any(|column| column == "required_rescan_from_height")
+    {
+        ""
+    } else {
+        "ALTER TABLE spendability_state ADD COLUMN required_rescan_from_height INTEGER NOT NULL DEFAULT 0 CHECK (required_rescan_from_height >= 0);"
+    };
+    let add_import_generation = if columns
+        .iter()
+        .any(|column| column == "key_import_generation")
+    {
+        ""
+    } else {
+        "ALTER TABLE spendability_state ADD COLUMN key_import_generation INTEGER NOT NULL DEFAULT 0 CHECK (key_import_generation >= 0);"
+    };
+
+    conn.execute_batch(&format!(
+        r#"
+        BEGIN IMMEDIATE;
+
+        {add_rescan_floor}
+        {add_import_generation}
+
+        INSERT INTO migration_state (key, value, updated_at)
+        VALUES ('v37_verified_key_rescan_requirement', 'completed', datetime('now'))
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at;
+
+        COMMIT;
+        "#
+    ))
+    .map_err(|e| Error::Migration(e.to_string()))?;
+
+    Ok(())
+}
+
+fn migrate_v38(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(addresses)")?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let add_full_index = if columns
+        .iter()
+        .any(|column| column == "diversifier_index_be")
+    {
+        ""
+    } else {
+        "ALTER TABLE addresses ADD COLUMN diversifier_index_be BLOB CHECK (diversifier_index_be IS NULL OR length(diversifier_index_be) = 11);"
+    };
+
+    conn.execute_batch(&format!(
+        r#"
+        BEGIN IMMEDIATE;
+
+        {add_full_index}
+
+        -- Big-endian storage makes SQLite's bytewise BLOB ordering match the
+        -- numeric ordering of ZIP-32's little-endian 88-bit index.
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_addresses_full_diversifier
+            ON addresses(
+                account_id,
+                key_id,
+                address_scope,
+                address_type,
+                diversifier_index_be
+            )
+            WHERE key_id IS NOT NULL AND diversifier_index_be IS NOT NULL;
+
+        INSERT INTO migration_state (key, value, updated_at)
+        VALUES ('v38_full_diversifier_indices', 'completed', datetime('now'))
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at;
+
+        COMMIT;
+        "#
+    ))
+    .map_err(|e| Error::Migration(e.to_string()))?;
+
+    Ok(())
+}
+
+fn migrate_v39(conn: &Connection) -> Result<()> {
+    // Some early development databases reported a newer schema version while
+    // missing the v33 durable-intent table. Re-run the idempotent prerequisite
+    // so v39 repairs that shape instead of failing wallet startup.
+    migrate_v33(conn)?;
+
+    let mut stmt = conn.prepare("PRAGMA table_info(outgoing_transaction_intents)")?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let add_expiry_height = if columns.iter().any(|column| column == "expiry_height") {
+        ""
+    } else {
+        "ALTER TABLE outgoing_transaction_intents ADD COLUMN expiry_height INTEGER NOT NULL DEFAULT 0 CHECK (expiry_height >= 0);"
+    };
+
+    conn.execute_batch(&format!(
+        r#"
+        BEGIN IMMEDIATE;
+
+        {add_expiry_height}
+
+        INSERT INTO migration_state (key, value, updated_at)
+        VALUES ('v39_outgoing_transaction_expiry', 'completed', datetime('now'))
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at;
+
+        COMMIT;
+        "#
+    ))
+    .map_err(|e| Error::Migration(e.to_string()))?;
+
+    Ok(())
+}
+
+fn migrate_v40(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        BEGIN IMMEDIATE;
+
+        CREATE TABLE IF NOT EXISTS signing_key_protection (
+            wallet_id TEXT PRIMARY KEY,
+            account_id INTEGER NOT NULL,
+            kdf_salt BLOB NOT NULL,
+            credential_check BLOB NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_signing_key_protection_account
+            ON signing_key_protection(account_id);
+
+        INSERT INTO migration_state (key, value, updated_at)
+        VALUES ('v40_wallet_signing_sessions', 'completed', datetime('now'))
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at;
+
+        COMMIT;
+        "#,
+    )
+    .map_err(|e| Error::Migration(e.to_string()))?;
+
+    Ok(())
+}
+
+fn migrate_v41(conn: &Connection) -> Result<()> {
+    // Durable interruption latch for spendability.
+    //
+    // `mark_sync_interrupted` used to record an interruption only in
+    // `spendable`/`reason_code`, both of which the public status recomputes
+    // from the rescan/repair gates and the anchor heights. A wallet that had
+    // been validated before therefore reported `OK` again as soon as a sync
+    // failed, against an anchor the failed run never revalidated. The latch
+    // below is the durable signal the public status honours.
+    //
+    // The `spendability_state` CREATE TABLE statements in the earlier
+    // migrations are deliberately left untouched: as with
+    // `required_rescan_from_height` and `key_import_generation` in v37, a
+    // fresh database runs every migration in order, so the ALTER below gives
+    // fresh and upgraded databases the same final schema.
+    let mut stmt = conn.prepare("PRAGMA table_info(spendability_state)")?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    // An empty column list means the table itself is absent. Every genuine
+    // upgrade path has it by now (v20 creates it, v25/v27/v28 rebuild it), but
+    // a database that reports a newer schema version than its actual shape
+    // must not fail wallet startup here. This mirrors the defensive handling
+    // v39 already applies to the v33 table.
+    let table_present = !columns.is_empty();
+    let add_sync_interrupted = if !table_present
+        || columns.iter().any(|column| column == "sync_interrupted")
+    {
+        ""
+    } else {
+        "ALTER TABLE spendability_state ADD COLUMN sync_interrupted INTEGER NOT NULL DEFAULT 0 CHECK (sync_interrupted IN (0,1));"
+    };
+
+    conn.execute_batch(&format!(
+        r#"
+        BEGIN IMMEDIATE;
+
+        {add_sync_interrupted}
+
+        INSERT INTO migration_state (key, value, updated_at)
+        VALUES ('v41_sync_interruption_latch', 'completed', datetime('now'))
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at;
+
+        COMMIT;
+        "#
+    ))
+    .map_err(|e| Error::Migration(e.to_string()))?;
 
     Ok(())
 }
@@ -1954,4 +2393,84 @@ fn migrate_v29(conn: &Connection) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod concurrent_open_tests {
+    use super::*;
+    #[test]
+    fn simultaneous_wallet_opens_do_not_replay_legacy_witness_migrations() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("legacy-wallet.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            migrate_v1(&conn).unwrap();
+            migrate_v2(&conn).unwrap();
+            migrate_v3(&conn).unwrap();
+            migrate_v4(&conn).unwrap();
+            migrate_v5(&conn).unwrap();
+            migrate_v6(&conn).unwrap();
+            migrate_v7(&conn).unwrap();
+            migrate_v8(&conn).unwrap();
+            migrate_v9(&conn).unwrap();
+            migrate_v10(&conn).unwrap();
+            migrate_v11(&conn).unwrap();
+            migrate_v12(&conn).unwrap();
+            migrate_v13(&conn).unwrap();
+            migrate_v14(&conn).unwrap();
+            migrate_v15(&conn).unwrap();
+            migrate_v16(&conn).unwrap();
+            migrate_v17(&conn).unwrap();
+            migrate_v18(&conn).unwrap();
+            migrate_v19(&conn).unwrap();
+            migrate_v20(&conn).unwrap();
+            migrate_v21(&conn).unwrap();
+            migrate_v22(&conn).unwrap();
+            set_schema_version(&conn, 22).unwrap();
+            conn.execute(
+                "INSERT INTO accounts (id, name, created_at) VALUES (901, 'preserved-wallet', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO address_book (wallet_id, address, label, created_at, updated_at)
+                 VALUES ('wallet-a', 'fixture-address', 'Preserved contact', '2026-09-10', '2026-09-10')",
+                [],
+            ).unwrap();
+        }
+        let barrier = Arc::new(Barrier::new(4));
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let conn = Connection::open(path).unwrap();
+                    conn.busy_timeout(Duration::from_secs(10)).unwrap();
+                    barrier.wait();
+                    run_migrations(&conn)
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap().unwrap();
+        }
+        let conn = Connection::open(path).unwrap();
+        let name: String = conn
+            .query_row("SELECT name FROM accounts WHERE id = 901", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(name, "preserved-wallet");
+        let contact: String = conn
+            .query_row(
+                "SELECT label FROM address_book WHERE wallet_id = 'wallet-a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(contact, "Preserved contact");
+        run_migrations(&conn).unwrap();
+    }
 }

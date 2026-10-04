@@ -350,7 +350,7 @@ pub(super) fn ensure_wallet_registry_schema(db: &Database) -> Result<()> {
         "#,
     )?;
 
-    // Handle migration for existing databases missing the new columns
+    // Best-effort migrations for existing registries missing the new columns.
     let _ = db.conn().execute(
         "ALTER TABLE wallet_registry ADD COLUMN network_type TEXT",
         [],
@@ -435,7 +435,11 @@ pub(super) fn open_wallet_db_with_passphrase(
         &key_id,
     )?;
 
-    Repository::new(&db).normalize_wallet_secrets_storage()?;
+    let repo = Repository::new(&db);
+    repo.normalize_wallet_secrets_storage()?;
+    if let Some(secret) = repo.get_wallet_secret(wallet_id)? {
+        repo.ensure_note_birthday_recovery_migration(secret.account_id)?;
+    }
 
     Ok((db, key, master_key))
 }
@@ -473,6 +477,62 @@ pub(super) fn invalidate_all_wallet_db_caches() {
         cache.borrow_mut().entries.clear();
     });
     invalidate_wallet_db_cache_epoch();
+}
+
+pub(super) fn remove_wallet_storage_artifacts(wallet_id: &str) {
+    invalidate_wallet_db_cache_for(wallet_id);
+
+    if let Some(keystore) = platform_keystore() {
+        let key_id = format!("pirate_wallet_{}_db", wallet_id);
+        if let Err(error) = keystore.delete_key(&key_id) {
+            tracing::warn!(
+                "Failed to remove platform key for wallet {}: {}",
+                wallet_id,
+                error
+            );
+        }
+    }
+
+    let mut paths = Vec::new();
+    match wallet_db_path_for(wallet_id) {
+        Ok(db_path) => {
+            let mut wal_path = db_path.as_os_str().to_os_string();
+            wal_path.push("-wal");
+            let mut shm_path = db_path.as_os_str().to_os_string();
+            shm_path.push("-shm");
+            paths.extend([db_path, PathBuf::from(wal_path), PathBuf::from(shm_path)]);
+        }
+        Err(error) => tracing::warn!(
+            "Failed to resolve database path while cleaning wallet {}: {}",
+            wallet_id,
+            error
+        ),
+    }
+    for path in [
+        wallet_db_salt_path(wallet_id),
+        wallet_db_key_path(wallet_id),
+    ] {
+        match path {
+            Ok(path) => paths.push(path),
+            Err(error) => tracing::warn!(
+                "Failed to resolve key path while cleaning wallet {}: {}",
+                wallet_id,
+                error
+            ),
+        }
+    }
+
+    for path in paths {
+        if let Err(error) = fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    "Failed to remove wallet artifact {}: {}",
+                    path.display(),
+                    error
+                );
+            }
+        }
+    }
 }
 
 pub(super) fn open_wallet_db_for(wallet_id: &str) -> Result<(Rc<Database>, Repository<'static>)> {
@@ -773,6 +833,52 @@ fn reencrypt_wallet_tables(
     }
 
     {
+        // Disclosure recovery reads the account viewing keys as well as the
+        // legacy wallet secret. Rotate their outer wallet encryption together;
+        // the inner spending-password envelopes are deliberately preserved.
+        let mut stmt = conn.prepare(
+            "SELECT id, sapling_extsk, sapling_dfvk, orchard_extsk, orchard_fvk, encrypted_mnemonic FROM account_keys",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<Vec<u8>>>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+                row.get::<_, Option<Vec<u8>>>(3)?,
+                row.get::<_, Option<Vec<u8>>>(4)?,
+                row.get::<_, Option<Vec<u8>>>(5)?,
+            ))
+        })?;
+        let rows_cache = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (id, sapling_extsk, sapling_dfvk, orchard_extsk, orchard_fvk, mnemonic) in rows_cache {
+            conn.execute(
+                "UPDATE account_keys SET sapling_extsk = ?1, sapling_dfvk = ?2, orchard_extsk = ?3, orchard_fvk = ?4, encrypted_mnemonic = ?5 WHERE id = ?6",
+                params![reencrypt_optional_blob(old_key, new_key, sapling_extsk)?,
+                    reencrypt_optional_blob(old_key, new_key, sapling_dfvk)?,
+                    reencrypt_optional_blob(old_key, new_key, orchard_extsk)?,
+                    reencrypt_optional_blob(old_key, new_key, orchard_fvk)?,
+                    reencrypt_optional_blob(old_key, new_key, mnemonic)?, id],
+            )?;
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare("SELECT rowid, payload FROM payment_disclosures")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        let rows_cache = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (id, payload) in rows_cache {
+            conn.execute(
+                "UPDATE payment_disclosures SET payload = ?1 WHERE rowid = ?2",
+                params![reencrypt_blob(old_key, new_key, &payload)?, id],
+            )?;
+        }
+    }
+
+    {
         let mut stmt = conn.prepare("SELECT height, frontier FROM frontier_snapshots")?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
@@ -935,6 +1041,7 @@ pub(super) fn change_app_passphrase(
     ensure_wallet_registry_loaded()?;
 
     sync_control::clear_passphrase_change_sync_state();
+    spending_protection::lock_all_signing_sessions();
     tracing::info!("App passphrase updated successfully");
     Ok(())
 }

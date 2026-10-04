@@ -1,4 +1,4 @@
-# Flutter Rust Bridge v2.11 Configuration
+# Flutter Rust Bridge v2.13 Configuration
 # https://cjycode.com/flutter_rust_bridge/
 
 # Rust crate configuration (v2 syntax)
@@ -13,3 +13,17 @@ dart_entrypoint_class_name: RustLib
 
 # Full dependency mode
 full_dep: true
+
+# LLVM path for ffigen
+llvm_path:
+  - "/usr/lib/llvm-16"
+  - "/usr/lib/llvm-15"
+  - "/usr/lib/llvm-14"
+  - "/usr/lib/llvm-13"
+  - "/usr/lib/llvm-12"
+  - "/usr/lib/llvm-11"
+  - "/home/q/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64"
+  - "/usr/local/opt/llvm"
+  - "/opt/homebrew/opt/llvm"
+
+llvm_compiler_opts: "-I/usr/lib/gcc/x86_64-linux-gnu/12/include -I/usr/include"

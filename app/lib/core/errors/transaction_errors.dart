@@ -428,8 +428,9 @@ class TransactionErrorMapper {
       return TransactionError(
         type: TransactionErrorType.invalidAddress,
         message: 'Invalid address format'.tr,
-        suggestion: 'Address must start with {prefixes}.'
-            .trArgs({'prefixes': rules.expectedPrefixes}),
+        suggestion: 'Address must start with {prefixes}.'.trArgs({
+          'prefixes': rules.expectedPrefixes,
+        }),
       );
     }
 

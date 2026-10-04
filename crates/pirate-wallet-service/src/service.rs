@@ -4,19 +4,25 @@ use serde_json::{json, to_value, Value};
 
 pub use crate::{
     AddressBalanceInfo, AddressBookColorTag, AddressBookEntryFfi, AddressInfo, AddressValidation,
-    Balance, BuildInfo, CheckpointInfo, ConsensusBranchValidation, FeeInfo, KeyExportInfo,
-    KeyGroupInfo, KeyTypeInfo, LightdEndpoint, NodeTestResult, NoteInfo, Output, PaymentDisclosure,
+    AddressedDeposit, Balance, BuildInfo, CheckpointInfo, ConsensusBranchValidation,
+    DepositAddressScope, EndpointPoolDiagnostics, FeeInfo, KeyExportInfo, KeyGroupInfo,
+    KeyTypeInfo, LightdEndpoint, NodeTestResult, NoteInfo, Output, PaymentDisclosure,
     PaymentDisclosureVerification, PendingTx, QortalP2shRedeemRequest, QortalP2shSendRequest,
     QortalSendRequest, SeedExportWarnings, ShieldedPoolBalances, SignedTx, SpendabilityStatus,
-    SyncLogEntryFfi, SyncMode, SyncStatus, TransactionDetails, TransactionRecipient, TunnelMode,
-    TxInfo, WalletId, WalletMeta, WatchOnlyBannerInfo, WatchOnlyCapabilitiesInfo,
+    SyncLogEntryFfi, SyncMode, SyncStatus, TransactionCursor, TransactionDetails, TransactionPage,
+    TransactionRecipient, TunnelMode, TxInfo, VerifiedSpendingKeyImport, VerifiedSpendingKeyPool,
+    WalletId, WalletMeta, WalletSigningStatus, WatchOnlyBannerInfo, WatchOnlyCapabilitiesInfo,
 };
-pub use pirate_core::{MnemonicInspection, MnemonicLanguage, PirateNetwork};
+pub use pirate_core::{MnemonicInspection, MnemonicLanguage};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum WalletServiceRequest {
     GetBuildInfo,
+    InitializeSaplingParameters {
+        spend_path: String,
+        output_path: String,
+    },
     WalletRegistryExists,
     ListWallets,
     GetActiveWallet,
@@ -24,10 +30,15 @@ pub enum WalletServiceRequest {
         name: String,
         birthday_opt: Option<u32>,
         mnemonic_language: Option<MnemonicLanguage>,
+        #[serde(default)]
         network_type_opt: Option<String>,
+        #[serde(default)]
         endpoint_opt: Option<String>,
+        #[serde(default)]
         overwinter_height_opt: Option<u32>,
+        #[serde(default)]
         sapling_height_opt: Option<u32>,
+        #[serde(default)]
         orchard_height_opt: Option<u32>,
     },
     RestoreWallet {
@@ -35,21 +46,31 @@ pub enum WalletServiceRequest {
         mnemonic: String,
         birthday_opt: Option<u32>,
         mnemonic_language: Option<MnemonicLanguage>,
+        #[serde(default)]
         network_type_opt: Option<String>,
+        #[serde(default)]
         endpoint_opt: Option<String>,
+        #[serde(default)]
         overwinter_height_opt: Option<u32>,
+        #[serde(default)]
         sapling_height_opt: Option<u32>,
+        #[serde(default)]
         orchard_height_opt: Option<u32>,
     },
     ImportViewingWallet {
         name: String,
         sapling_viewing_key: Option<String>,
-        orchard_viewing_key: Option<String>,
+        ironwood_viewing_key: Option<String>,
         birthday: u32,
+        #[serde(default)]
         network_type_opt: Option<String>,
+        #[serde(default)]
         endpoint_opt: Option<String>,
+        #[serde(default)]
         overwinter_height_opt: Option<u32>,
+        #[serde(default)]
         sapling_height_opt: Option<u32>,
+        #[serde(default)]
         orchard_height_opt: Option<u32>,
     },
     SwitchWallet {
@@ -124,6 +145,21 @@ pub enum WalletServiceRequest {
     GetSpendabilityStatus {
         wallet_id: WalletId,
     },
+    EnableWalletSigningProtection {
+        wallet_id: WalletId,
+        session_credential: String,
+    },
+    UnlockWalletSigning {
+        wallet_id: WalletId,
+        session_credential: String,
+    },
+    LockWalletSigning {
+        wallet_id: WalletId,
+    },
+    LockAllWalletSigning,
+    GetWalletSigningStatus {
+        wallet_id: WalletId,
+    },
     ListKeyGroups {
         wallet_id: WalletId,
     },
@@ -134,7 +170,20 @@ pub enum WalletServiceRequest {
     ImportSpendingKey {
         wallet_id: WalletId,
         sapling_key: Option<String>,
-        orchard_key: Option<String>,
+        ironwood_key: Option<String>,
+        label: Option<String>,
+        birthday_height: u32,
+    },
+    RemoveImportedSpendingKey {
+        wallet_id: WalletId,
+        key_id: i64,
+    },
+    ImportSpendingKeyVerified {
+        wallet_id: WalletId,
+        pool: VerifiedSpendingKeyPool,
+        spending_key: String,
+        expected_address: String,
+        address_index: u32,
         label: Option<String>,
         birthday_height: u32,
     },
@@ -146,6 +195,15 @@ pub enum WalletServiceRequest {
         wallet_id: WalletId,
         limit: Option<u32>,
     },
+    ListIncomingDeposits {
+        wallet_id: WalletId,
+        limit: Option<u32>,
+    },
+    ListTransactionsPage {
+        wallet_id: WalletId,
+        cursor: Option<TransactionCursor>,
+        page_size: u32,
+    },
     QortalSyncStatus {
         wallet_id: WalletId,
     },
@@ -153,6 +211,10 @@ pub enum WalletServiceRequest {
         wallet_id: WalletId,
     },
     QortalListTransactions {
+        wallet_id: WalletId,
+        limit: Option<u32>,
+    },
+    QortalListTransactionsPartial {
         wallet_id: WalletId,
         limit: Option<u32>,
     },
@@ -193,7 +255,7 @@ pub enum WalletServiceRequest {
         txid: String,
         output_index: u32,
     },
-    ExportOrchardPaymentDisclosure {
+    ExportIronwoodPaymentDisclosure {
         wallet_id: WalletId,
         txid: String,
         action_index: u32,
@@ -274,10 +336,19 @@ pub enum WalletServiceRequest {
     GetLightdEndpointConfig {
         wallet_id: WalletId,
     },
+    GetLightdEndpointPoolDiagnostics {
+        wallet_id: WalletId,
+    },
     SetLightdEndpoint {
         wallet_id: WalletId,
         url: String,
         tls_pin_opt: Option<String>,
+    },
+    SetLightdEndpointPool {
+        wallet_id: WalletId,
+        url: String,
+        tls_pin_opt: Option<String>,
+        failover_endpoints: Vec<String>,
     },
     GetTunnel,
     SetTunnel {
@@ -341,6 +412,8 @@ pub enum WalletServiceRequest {
         pending: PendingTx,
     },
     BroadcastTx {
+        #[serde(default)]
+        wallet_id: Option<WalletId>,
         signed: SignedTx,
     },
     StartSeedExport {
@@ -366,7 +439,7 @@ pub enum WalletServiceRequest {
     ExportSaplingViewingKey {
         wallet_id: WalletId,
     },
-    ExportOrchardViewingKey {
+    ExportIronwoodViewingKey {
         wallet_id: WalletId,
     },
     ExportSaplingViewingKeySecure {
@@ -436,6 +509,9 @@ pub enum WalletServiceRequest {
         mnemonic: String,
     },
     GetNetworkInfo,
+    IsIronwoodActiveForWallet {
+        wallet_id: WalletId,
+    },
     FormatAmount {
         #[serde(with = "crate::models::amount_json::u64")]
         arrrtoshis: u64,
@@ -467,6 +543,21 @@ impl WalletService {
 
         match request {
             WalletServiceRequest::GetBuildInfo => serialize(ffi::get_build_info()?),
+            WalletServiceRequest::InitializeSaplingParameters {
+                spend_path,
+                output_path,
+            } => {
+                // File validation and prover preparation are CPU/IO work, not wallet
+                // operations. Keep them off the service's async runtime threads.
+                tokio::task::spawn_blocking(move || {
+                    pirate_core::initialize_sapling_parameters(
+                        std::path::Path::new(&spend_path),
+                        std::path::Path::new(&output_path),
+                    )
+                })
+                .await??;
+                Ok(ack())
+            }
             WalletServiceRequest::WalletRegistryExists => serialize(ffi::wallet_registry_exists()?),
             WalletServiceRequest::ListWallets => serialize(ffi::list_wallets()?),
             WalletServiceRequest::GetActiveWallet => serialize(ffi::get_active_wallet()?),
@@ -514,7 +605,7 @@ impl WalletService {
             WalletServiceRequest::ImportViewingWallet {
                 name,
                 sapling_viewing_key,
-                orchard_viewing_key,
+                ironwood_viewing_key,
                 birthday,
                 network_type_opt,
                 endpoint_opt,
@@ -524,7 +615,7 @@ impl WalletService {
             } => serialize(ffi::import_viewing_wallet(
                 name,
                 sapling_viewing_key,
-                orchard_viewing_key,
+                ironwood_viewing_key,
                 birthday,
                 network_type_opt,
                 endpoint_opt,
@@ -628,6 +719,27 @@ impl WalletService {
             WalletServiceRequest::GetSpendabilityStatus { wallet_id } => {
                 serialize(ffi::get_spendability_status(wallet_id)?)
             }
+            WalletServiceRequest::EnableWalletSigningProtection {
+                wallet_id,
+                session_credential,
+            } => serialize(ffi::enable_wallet_signing_protection(
+                wallet_id,
+                session_credential,
+            )?),
+            WalletServiceRequest::UnlockWalletSigning {
+                wallet_id,
+                session_credential,
+            } => serialize(ffi::unlock_wallet_signing(wallet_id, session_credential)?),
+            WalletServiceRequest::LockWalletSigning { wallet_id } => {
+                serialize(ffi::lock_wallet_signing(wallet_id)?)
+            }
+            WalletServiceRequest::LockAllWalletSigning => {
+                ffi::lock_all_wallet_signing()?;
+                Ok(ack())
+            }
+            WalletServiceRequest::GetWalletSigningStatus { wallet_id } => {
+                serialize(ffi::get_wallet_signing_status(wallet_id)?)
+            }
             WalletServiceRequest::ListKeyGroups { wallet_id } => {
                 serialize(ffi::list_key_groups(wallet_id)?)
             }
@@ -637,16 +749,43 @@ impl WalletService {
             WalletServiceRequest::ImportSpendingKey {
                 wallet_id,
                 sapling_key,
-                orchard_key,
+                ironwood_key,
                 label,
                 birthday_height,
-            } => serialize(ffi::import_spending_key(
+            } => serialize(
+                ffi::import_spending_key_async(
+                    wallet_id,
+                    sapling_key,
+                    ironwood_key,
+                    label,
+                    birthday_height,
+                )
+                .await?,
+            ),
+            WalletServiceRequest::RemoveImportedSpendingKey { wallet_id, key_id } => {
+                ffi::remove_imported_spending_key_async(wallet_id, key_id).await?;
+                Ok(ack())
+            }
+            WalletServiceRequest::ImportSpendingKeyVerified {
                 wallet_id,
-                sapling_key,
-                orchard_key,
+                pool,
+                spending_key,
+                expected_address,
+                address_index,
                 label,
                 birthday_height,
-            )?),
+            } => serialize(
+                ffi::import_spending_key_verified(
+                    wallet_id,
+                    pool,
+                    spending_key,
+                    expected_address,
+                    address_index,
+                    label,
+                    birthday_height,
+                )
+                .await?,
+            ),
             WalletServiceRequest::ExportSeedRaw {
                 wallet_id,
                 mnemonic_language,
@@ -654,6 +793,14 @@ impl WalletService {
             WalletServiceRequest::ListTransactions { wallet_id, limit } => {
                 serialize(ffi::list_transactions(wallet_id, limit)?)
             }
+            WalletServiceRequest::ListIncomingDeposits { wallet_id, limit } => {
+                serialize(ffi::list_incoming_deposits(wallet_id, limit)?)
+            }
+            WalletServiceRequest::ListTransactionsPage {
+                wallet_id,
+                cursor,
+                page_size,
+            } => serialize(ffi::list_transactions_page(wallet_id, cursor, page_size)?),
             WalletServiceRequest::QortalSyncStatus { wallet_id } => {
                 serialize(ffi::qortal_sync_status(wallet_id)?)
             }
@@ -662,6 +809,9 @@ impl WalletService {
             }
             WalletServiceRequest::QortalListTransactions { wallet_id, limit } => {
                 serialize(ffi::qortal_list_transactions(wallet_id, limit).await?)
+            }
+            WalletServiceRequest::QortalListTransactionsPartial { wallet_id, limit } => {
+                serialize(ffi::qortal_list_transactions_partial(wallet_id, limit).await?)
             }
             WalletServiceRequest::QortalSend { wallet_id, request } => {
                 serialize(ffi::qortal_send(wallet_id, request).await?)
@@ -698,12 +848,12 @@ impl WalletService {
             } => serialize(
                 ffi::export_sapling_payment_disclosure(wallet_id, txid, output_index).await?,
             ),
-            WalletServiceRequest::ExportOrchardPaymentDisclosure {
+            WalletServiceRequest::ExportIronwoodPaymentDisclosure {
                 wallet_id,
                 txid,
                 action_index,
             } => serialize(
-                ffi::export_orchard_payment_disclosure(wallet_id, txid, action_index).await?,
+                ffi::export_ironwood_payment_disclosure(wallet_id, txid, action_index).await?,
             ),
             WalletServiceRequest::VerifyPaymentDisclosure {
                 wallet_id,
@@ -783,12 +933,24 @@ impl WalletService {
             WalletServiceRequest::GetLightdEndpointConfig { wallet_id } => {
                 serialize(ffi::get_lightd_endpoint_config(wallet_id)?)
             }
+            WalletServiceRequest::GetLightdEndpointPoolDiagnostics { wallet_id } => {
+                serialize(ffi::get_lightd_endpoint_pool_diagnostics(wallet_id).await?)
+            }
             WalletServiceRequest::SetLightdEndpoint {
                 wallet_id,
                 url,
                 tls_pin_opt,
             } => {
                 ffi::set_lightd_endpoint(wallet_id, url, tls_pin_opt)?;
+                Ok(ack())
+            }
+            WalletServiceRequest::SetLightdEndpointPool {
+                wallet_id,
+                url,
+                tls_pin_opt,
+                failover_endpoints,
+            } => {
+                ffi::set_lightd_endpoint_pool(wallet_id, url, tls_pin_opt, failover_endpoints)?;
                 Ok(ack())
             }
             WalletServiceRequest::GetTunnel => serialize(ffi::get_tunnel()?),
@@ -874,9 +1036,12 @@ impl WalletService {
             WalletServiceRequest::SignTx { wallet_id, pending } => {
                 serialize(ffi::sign_tx(wallet_id, pending)?)
             }
-            WalletServiceRequest::BroadcastTx { signed } => {
-                serialize(ffi::broadcast_tx(signed).await?)
-            }
+            WalletServiceRequest::BroadcastTx { wallet_id, signed } => match wallet_id {
+                Some(wallet_id) => {
+                    serialize(ffi::broadcast_tx_for_wallet(wallet_id, signed).await?)
+                }
+                None => serialize(ffi::broadcast_tx(signed).await?),
+            },
             WalletServiceRequest::StartSeedExport { wallet_id } => {
                 serialize(ffi::start_seed_export(wallet_id)?)
             }
@@ -914,8 +1079,8 @@ impl WalletService {
             WalletServiceRequest::ExportSaplingViewingKey { wallet_id } => {
                 serialize(ffi::export_sapling_viewing_key(wallet_id)?)
             }
-            WalletServiceRequest::ExportOrchardViewingKey { wallet_id } => {
-                serialize(ffi::export_orchard_viewing_key(wallet_id)?)
+            WalletServiceRequest::ExportIronwoodViewingKey { wallet_id } => {
+                serialize(ffi::export_ironwood_viewing_key(wallet_id)?)
             }
             WalletServiceRequest::ExportSaplingViewingKeySecure { wallet_id } => {
                 serialize(ffi::export_sapling_viewing_key_secure(wallet_id)?)
@@ -1002,6 +1167,9 @@ impl WalletService {
                 serialize(ffi::inspect_mnemonic(mnemonic)?)
             }
             WalletServiceRequest::GetNetworkInfo => serialize(ffi::get_network_info()?),
+            WalletServiceRequest::IsIronwoodActiveForWallet { wallet_id } => {
+                serialize(ffi::is_ironwood_active_for_wallet(wallet_id)?)
+            }
             WalletServiceRequest::FormatAmount { arrrtoshis } => {
                 serialize(ffi::format_amount(arrrtoshis)?)
             }
@@ -1019,15 +1187,7 @@ impl WalletService {
         // `block_on` returned, which immediately aborted the sync task. A host
         // that drives the service entirely through `execute_blocking` (e.g. the
         // React Native binding) could therefore never make sync progress.
-        static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-        let runtime = RUNTIME.get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .expect("failed to build wallet service runtime")
-        });
-        runtime.block_on(self.execute(request))
+        crate::runtime::block_on(self.execute(request))
     }
 
     pub fn execute_json(&self, request_json: &str, pretty: bool) -> String {
@@ -1073,4 +1233,133 @@ fn serialize<T: Serialize>(value: T) -> Result<Value> {
 
 fn serialize_amount(value: u64) -> Result<Value> {
     Ok(Value::String(value.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_sapling_parameter_request_uses_explicit_file_paths() {
+        let request = serde_json::from_value::<WalletServiceRequest>(json!({
+            "method": "initialize_sapling_parameters",
+            "spend_path": "/private/files/sapling-spend.params",
+            "output_path": "/private/files/sapling-output.params"
+        }))
+        .unwrap();
+        assert!(matches!(
+            request,
+            WalletServiceRequest::InitializeSaplingParameters { spend_path, output_path }
+                if spend_path == "/private/files/sapling-spend.params"
+                    && output_path == "/private/files/sapling-output.params"
+        ));
+    }
+
+    #[cfg(not(feature = "embedded-sapling-params"))]
+    #[test]
+    fn missing_external_parameters_return_a_recoverable_json_error() {
+        let response = WalletService::new().execute_json(
+            r#"{"method":"initialize_sapling_parameters","spend_path":"/missing/sapling-spend.params","output_path":"/missing/sapling-output.params"}"#,
+            false,
+        );
+        let envelope: JsonEnvelope = serde_json::from_str(&response).unwrap();
+        assert!(!envelope.ok);
+        assert!(envelope.result.is_none());
+        assert!(envelope.error.unwrap().contains("Sapling"));
+    }
+
+    #[test]
+    fn incoming_deposit_request_uses_the_public_json_method() {
+        let request = serde_json::from_value::<WalletServiceRequest>(json!({
+            "method": "list_incoming_deposits",
+            "wallet_id": "merchant-wallet",
+            "limit": 25
+        }))
+        .unwrap();
+
+        assert!(matches!(
+            request,
+            WalletServiceRequest::ListIncomingDeposits {
+                wallet_id,
+                limit: Some(25)
+            } if wallet_id == "merchant-wallet"
+        ));
+    }
+
+    #[test]
+    fn verified_spending_key_import_request_uses_explicit_non_heuristic_fields() {
+        let request = serde_json::from_value::<WalletServiceRequest>(json!({
+            "method": "import_spending_key_verified",
+            "wallet_id": "recovery-wallet",
+            "pool": "sapling",
+            "spending_key": "secret-extended-key-main1redacted",
+            "expected_address": "zs1expected",
+            "address_index": 7,
+            "label": "Recovered wallet",
+            "birthday_height": 123
+        }))
+        .unwrap();
+
+        assert!(matches!(
+            request,
+            WalletServiceRequest::ImportSpendingKeyVerified {
+                wallet_id,
+                pool: VerifiedSpendingKeyPool::Sapling,
+                spending_key,
+                expected_address,
+                address_index: 7,
+                label: Some(label),
+                birthday_height: 123,
+            } if wallet_id == "recovery-wallet"
+                && spending_key == "secret-extended-key-main1redacted"
+                && expected_address == "zs1expected"
+                && label == "Recovered wallet"
+        ));
+    }
+
+    #[test]
+    fn verified_spending_key_import_result_contains_no_key_material() {
+        let value = serialize(VerifiedSpendingKeyImport {
+            key_id: 42,
+            pool: VerifiedSpendingKeyPool::Ironwood,
+            address: "pirate1verified".to_string(),
+            address_index: 3,
+            birthday_height: 100,
+            already_imported: false,
+            rescan_required: true,
+            required_rescan_from_height: Some(90),
+        })
+        .unwrap();
+
+        assert_eq!(value["key_id"], 42);
+        assert_eq!(value["pool"], "ironwood");
+        assert_eq!(value["address"], "pirate1verified");
+        assert_eq!(value["required_rescan_from_height"], 90);
+        assert!(value.get("spending_key").is_none());
+        assert!(value.get("sapling_key").is_none());
+        assert!(value.get("ironwood_key").is_none());
+    }
+
+    #[test]
+    fn incoming_deposit_json_preserves_stable_identity_and_amount_precision() {
+        let value = serialize(AddressedDeposit {
+            txid: "ab".repeat(32),
+            pool: crate::ShieldedAddressType::Ironwood,
+            output_index: 4,
+            address: "pirate1merchant".to_string(),
+            address_scope: DepositAddressScope::External,
+            height: Some(123),
+            timestamp: Some(456),
+            value: 9_007_199_254_740_993,
+            confirmations: 7,
+            confirmed: true,
+        })
+        .unwrap();
+
+        assert_eq!(value["pool"], "Ironwood");
+        assert_eq!(value["output_index"], 4);
+        assert_eq!(value["address_scope"], "external");
+        assert_eq!(value["value"], "9007199254740993");
+        assert_eq!(value["confirmations"], 7);
+    }
 }

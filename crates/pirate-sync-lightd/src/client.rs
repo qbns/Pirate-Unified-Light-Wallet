@@ -6,8 +6,10 @@
 //! - Retry logic with exponential backoff
 //! - Compact block streaming
 
+use crate::ordered_stream::{OrderedBlockAssembler, OrderedBlockChunk};
 use crate::proto_types as proto;
 use crate::{Error, Result};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use once_cell::sync::Lazy;
 use percent_encoding::percent_decode_str;
 use pirate_net::{
@@ -16,14 +18,17 @@ use pirate_net::{
     TransportConfig as NetTransportConfig, TransportManager as NetTransportManager,
     TransportMode as NetTransportMode,
 };
+use prost::Message;
 use rand::Rng;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::RwLock as StdRwLock;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{mpsc, Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tracing::{debug, error, info, warn};
 
@@ -33,16 +38,54 @@ use proto::{
     SubtreeRoot, TxFilter,
 };
 
-/// Default lightwalletd endpoint (known-working mainnet)
-pub const DEFAULT_LIGHTD_HOST: &str = "64.23.167.130";
+/// Default official Pirate Chain mainnet endpoint.
+pub const DEFAULT_LIGHTD_HOST: &str = "lightd1.pirate.black";
 /// Default lightwalletd port
-pub const DEFAULT_LIGHTD_PORT: u16 = 9067;
+pub const DEFAULT_LIGHTD_PORT: u16 = 443;
 /// Default TLS usage for the default endpoint
-pub const DEFAULT_LIGHTD_USE_TLS: bool = false;
+pub const DEFAULT_LIGHTD_USE_TLS: bool = true;
 /// Default SPKI pin for the official lightwalletd endpoint.
 pub const DEFAULT_LIGHTD_SPKI_PIN: &str = "";
 /// Default endpoint URL
-pub const DEFAULT_LIGHTD_URL: &str = "http://64.23.167.130:9067";
+pub const DEFAULT_LIGHTD_URL: &str = "https://lightd1.pirate.black:443";
+
+/// Curated Pirate Chain mainnet servers eligible for automatic historical sync.
+///
+/// Every candidate is still probed through the selected transport and must
+/// match the canonical chain metadata and block hash before it receives work.
+pub const MAINNET_AUTO_LIGHTD_URLS: &[&str] = &[
+    DEFAULT_LIGHTD_URL,
+    "https://lightwalletd1.cryptoforge.cc:443",
+    "https://lightwalletd2.cryptoforge.cc:443",
+    "https://pirate.mathnodes.com:443",
+    "https://arrr.qortal.link:443",
+    "https://arrr2.qortal.link:443",
+    "https://arrr3.qortal.link:443",
+];
+
+const HISTORICAL_STRIPE_BLOCKS: u64 = 256;
+const HISTORICAL_STRIPE_MIN_BLOCKS: u64 = HISTORICAL_STRIPE_BLOCKS * 2;
+const HISTORICAL_STRIPE_TIP_MARGIN: u64 = 100;
+const HISTORICAL_STRIPE_MAX_TIP_LAG: u64 = 24;
+const HISTORICAL_STRIPE_MAX_SOURCES: usize = 3;
+const HISTORICAL_STRIPE_HANDOFF_BYTES: u64 = 4 * 1024 * 1024;
+const HISTORICAL_STRIPE_SOURCE_FAILURES: u32 = 2;
+const ENDPOINT_POOL_TIP_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const COMPACT_CACHE_MAX_NODE_LAG: u64 = 24;
+
+fn write_endpoint_pool_debug_event(id: &str, message: &str, data: &str) {
+    pirate_core::debug_log::with_locked_file(|file| {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let _ = writeln!(
+            file,
+            r#"{{"id":"{}","timestamp":{},"location":"client.rs:endpoint_pool","message":"{}","data":{},"sessionId":"debug-session","runId":"run1","hypothesisId":"N"}}"#,
+            id, timestamp, message, data
+        );
+    });
+}
 
 /// Retry configuration for network operations
 #[derive(Debug, Clone)]
@@ -90,67 +133,200 @@ impl TransportMode {
 }
 
 struct GlobalTransportState {
-    manager: RwLock<Option<Arc<NetTransportManager>>>,
+    // Only clone/take/publish under this lock. Selection must be able to
+    // revoke old connections synchronously, before asynchronous startup.
+    manager: Arc<StdRwLock<Option<Arc<NetTransportManager>>>>,
+    retired: Arc<StdRwLock<Vec<Arc<NetTransportManager>>>>,
+    initialization: Arc<Mutex<()>>,
+    generation: AtomicU64,
+    shutdown_generation: AtomicU64,
 }
 
 impl GlobalTransportState {
-    async fn get_or_init(&self, config: NetTransportConfig) -> Result<Arc<NetTransportManager>> {
-        let config = resolve_transport_config(config);
-        let existing = {
-            let guard = self.manager.read().await;
-            guard.as_ref().map(Arc::clone)
-        };
-        if let Some(manager) = existing {
-            manager.update_config(config).await.map_err(map_net_error)?;
-            return Ok(manager);
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn ensure_generation(&self, generation: u64) -> Result<()> {
+        if self.generation() != generation
+            || self.shutdown_generation.load(Ordering::Acquire) == generation
+        {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+
+    async fn get_or_init(
+        self: Arc<Self>,
+        requested: NetTransportConfig,
+    ) -> Result<Arc<NetTransportManager>> {
+        let generation = self.generation();
+        self.get_or_init_for_generation(requested, generation).await
+    }
+
+    async fn get_or_init_for_generation(
+        self: Arc<Self>,
+        requested: NetTransportConfig,
+        generation: u64,
+    ) -> Result<Arc<NetTransportManager>> {
+        self.ensure_generation(generation)?;
+        requested.mode.ensure_available().map_err(map_net_error)?;
+        // Never satisfy an old request by silently routing it through the new
+        // transport. The endpoint and transport are one privacy decision: a
+        // stale I2P request must be cancelled, not sent directly (or via Tor).
+        if desired_transport_config()
+            .as_ref()
+            .is_some_and(|desired| desired != &requested)
+        {
+            return Err(Error::Cancelled);
+        }
+        // Serialize both creation and updates with shutdown. A stale Tor
+        // bootstrap must not update the shared manager after the new Direct
+        // request has already configured it (or vice versa).
+        let _initialization_guard = Arc::clone(&self.initialization).lock_owned().await;
+        self.ensure_generation(generation)?;
+        if desired_transport_config()
+            .as_ref()
+            .is_some_and(|desired| desired != &requested)
+        {
+            return Err(Error::Cancelled);
+        }
+        self.shutdown_retired().await;
+        self.ensure_generation(generation)?;
+        if desired_transport_config()
+            .as_ref()
+            .is_some_and(|desired| desired != &requested)
+        {
+            return Err(Error::Cancelled);
+        }
+        if let Some(manager) = self.clone().get().await {
+            if manager.matches_config(&requested) && !manager.is_invalidated() {
+                return Ok(manager);
+            }
+            self.retire_current();
+            self.shutdown_retired().await;
+            self.ensure_generation(generation)?;
         }
 
         let created = Arc::new(
-            NetTransportManager::new(config.clone())
+            NetTransportManager::new(requested.clone())
                 .await
                 .map_err(map_net_error)?,
         );
-        let existing = {
-            let mut guard = self.manager.write().await;
-            if let Some(manager) = guard.as_ref() {
-                Some(Arc::clone(manager))
-            } else {
-                *guard = Some(Arc::clone(&created));
-                None
+        {
+            // Use the same lock order as select_transport. A selection made
+            // during creation must not be followed by stale publication.
+            let desired = DESIRED_TRANSPORT_CONFIG
+                .read()
+                .map_err(|_| Error::Connection("Transport selection lock poisoned".into()))?;
+            if self.ensure_generation(generation).is_err()
+                || desired
+                    .as_ref()
+                    .is_some_and(|selected| selected != &requested)
+            {
+                created.invalidate_connections();
+                self.retired
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(Arc::clone(&created));
+                return Err(Error::Cancelled);
             }
-        };
+            let mut guard = self
+                .manager
+                .write()
+                .map_err(|_| Error::Connection("Transport manager lock poisoned".into()))?;
+            *guard = Some(Arc::clone(&created));
+        }
+        Ok(created)
+    }
 
-        if let Some(manager) = existing {
-            manager.update_config(config).await.map_err(map_net_error)?;
-            Ok(manager)
-        } else {
-            Ok(created)
+    async fn get(self: Arc<Self>) -> Option<Arc<NetTransportManager>> {
+        self.manager
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(Arc::clone)
+    }
+
+    async fn get_matching(
+        self: Arc<Self>,
+        requested: NetTransportConfig,
+    ) -> Option<Arc<NetTransportManager>> {
+        if desired_transport_config()
+            .as_ref()
+            .is_some_and(|desired| *desired != requested)
+        {
+            return None;
+        }
+        let config = resolve_transport_config(requested);
+        self.get()
+            .await
+            .filter(|manager| manager.matches_config(&config) && !manager.is_invalidated())
+    }
+
+    fn retire_current(&self) {
+        let mut guard = self
+            .manager
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(manager) = guard.take() {
+            manager.invalidate_connections();
+            self.retired
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(manager);
         }
     }
 
-    async fn get(&self) -> Option<Arc<NetTransportManager>> {
-        let manager = {
-            let guard = self.manager.read().await;
-            guard.as_ref().map(Arc::clone)
-        };
-        manager
+    async fn shutdown_retired(&self) {
+        let retired = self
+            .retired
+            .write()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_else(|poisoned| std::mem::take(&mut *poisoned.into_inner()));
+        for manager in retired {
+            manager.shutdown().await;
+        }
     }
 
-    async fn shutdown(&self) {
-        let manager = {
-            let mut guard = self.manager.write().await;
-            let manager = guard.as_ref().map(Arc::clone);
-            *guard = None;
-            manager
+    async fn shutdown(self: Arc<Self>) {
+        let generation = {
+            // Keep the selected private mode while teardown waits. Clearing
+            // it first would allow queued old Direct requests to initialise.
+            let _selection = DESIRED_TRANSPORT_CONFIG
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let generation = self
+                .generation
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            self.shutdown_generation
+                .store(generation, Ordering::Release);
+            self.retire_current();
+            generation
         };
-        if let Some(manager) = manager {
-            manager.shutdown().await;
+        let _initialization_guard = Arc::clone(&self.initialization).lock_owned().await;
+        self.shutdown_retired().await;
+        let mut selected = DESIRED_TRANSPORT_CONFIG
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.generation() == generation {
+            *selected = None;
+            // Clients created while teardown was pending must not reopen
+            // their captured transport after it completes either.
+            self.generation.fetch_add(1, Ordering::AcqRel);
         }
     }
 }
 
-static GLOBAL_TRANSPORT: Lazy<GlobalTransportState> = Lazy::new(|| GlobalTransportState {
-    manager: RwLock::new(None),
+static GLOBAL_TRANSPORT: Lazy<Arc<GlobalTransportState>> = Lazy::new(|| {
+    Arc::new(GlobalTransportState {
+        manager: Arc::new(StdRwLock::new(None)),
+        retired: Arc::new(StdRwLock::new(Vec::new())),
+        initialization: Arc::new(Mutex::new(())),
+        generation: AtomicU64::new(0),
+        shutdown_generation: AtomicU64::new(u64::MAX),
+    })
 });
 
 static DESIRED_TRANSPORT_CONFIG: Lazy<StdRwLock<Option<NetTransportConfig>>> =
@@ -159,12 +335,52 @@ static DESIRED_TRANSPORT_CONFIG: Lazy<StdRwLock<Option<NetTransportConfig>>> =
 static TOR_CONFIG_OVERRIDE: Lazy<std::sync::RwLock<Option<NetTorConfig>>> =
     Lazy::new(|| std::sync::RwLock::new(None));
 
-fn set_desired_transport_config(config: NetTransportConfig) {
-    if let Ok(mut guard) = DESIRED_TRANSPORT_CONFIG.write() {
+/// Revision of the selected transport, including connection teardown.
+/// Callers can avoid restarting synchronization for idempotent settings.
+pub fn transport_selection_generation() -> u64 {
+    GLOBAL_TRANSPORT.generation()
+}
+
+/// Record a user-selected transport before scheduling its asynchronous startup.
+/// A delayed bootstrap must not be allowed to replace a newer selection.
+pub fn select_transport(mode: TransportMode, socks5_url: Option<String>) -> Result<()> {
+    let config = build_transport_config_from_mode(mode, socks5_url.as_deref())?;
+    config.mode.ensure_available().map_err(map_net_error)?;
+    let mut guard = DESIRED_TRANSPORT_CONFIG
+        .write()
+        .map_err(|_| Error::Connection("Transport selection lock poisoned".to_string()))?;
+    if guard.as_ref() != Some(&config)
+        || GLOBAL_TRANSPORT.shutdown_generation.load(Ordering::Acquire)
+            == GLOBAL_TRANSPORT.generation()
+    {
+        // Revoke existing streams before returning to the caller. Changing
+        // only the manager configuration cannot revoke an established TCP
+        // connection or an Auto-pool clone of an old gRPC channel.
+        GLOBAL_TRANSPORT.retire_current();
+        GLOBAL_TRANSPORT.generation.fetch_add(1, Ordering::AcqRel);
         *guard = Some(config);
+    }
+    Ok(())
+}
+
+fn select_transport_if_unset(config: &NetTransportConfig) -> Result<()> {
+    config.mode.ensure_available().map_err(map_net_error)?;
+    let mut guard = DESIRED_TRANSPORT_CONFIG
+        .write()
+        .map_err(|_| Error::Connection("Transport selection lock poisoned".to_string()))?;
+    match guard.as_ref() {
+        Some(selected) if selected != config => Err(Error::Cancelled),
+        Some(_) => Ok(()),
+        None => {
+            GLOBAL_TRANSPORT.retire_current();
+            GLOBAL_TRANSPORT.generation.fetch_add(1, Ordering::AcqRel);
+            *guard = Some(config.clone());
+            Ok(())
+        }
     }
 }
 
+#[cfg(test)]
 fn clear_desired_transport_config() {
     if let Ok(mut guard) = DESIRED_TRANSPORT_CONFIG.write() {
         *guard = None;
@@ -227,10 +443,56 @@ impl Default for TlsConfig {
     }
 }
 
+/// One explicitly configured failover endpoint and its TLS identity.
+#[derive(Debug, Clone)]
+pub struct LightClientEndpoint {
+    /// Full HTTP(S) endpoint URL.
+    pub endpoint: String,
+    /// TLS, server-name, and SPKI pin configuration for this endpoint.
+    pub tls: TlsConfig,
+}
+
+impl LightClientEndpoint {
+    /// Create an endpoint with TLS inferred from its URL.
+    pub fn new(endpoint: impl Into<String>) -> Self {
+        let endpoint = endpoint.into();
+        let tls_enabled = LightClientConfig::infer_tls_enabled(&endpoint);
+        Self {
+            endpoint,
+            tls: TlsConfig {
+                enabled: tls_enabled,
+                ..TlsConfig::default()
+            },
+        }
+    }
+
+    /// Attach an SPKI pin to this endpoint.
+    pub fn with_spki_pin(mut self, pin: impl Into<String>) -> Self {
+        self.tls.enabled = true;
+        self.tls.spki_pin = Some(normalize_spki_pin(&pin.into()).to_string());
+        self
+    }
+}
+
+/// Result of a transport-preserving lightwalletd health probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointHealth {
+    /// Endpoint URL that was probed.
+    pub endpoint: String,
+    /// Whether the endpoint passed connectivity and same-chain checks.
+    pub healthy: bool,
+    /// Latest reported block height when available.
+    pub tip_height: Option<u64>,
+    /// Total readiness and canonical-chain probe latency in milliseconds.
+    pub latency_ms: Option<u64>,
+    /// Diagnostic reason when the endpoint is unavailable or rejected.
+    pub reason: Option<String>,
+}
+
 /// Client configuration
 #[derive(Debug, Clone)]
 pub struct LightClientConfig {
-    /// Endpoint URL (e.g., "http://64.23.167.130:9067")
+    /// Endpoint URL (e.g., "https://lightd1.pirate.black:443")
     pub endpoint: String,
     /// Transport mode (Tor, I2P, SOCKS5, or Direct)
     pub transport: TransportMode,
@@ -246,6 +508,11 @@ pub struct LightClientConfig {
     pub request_timeout: Duration,
     /// Legacy flag kept for compatibility (direct fallback is disabled).
     pub allow_direct_fallback: bool,
+    /// Explicit same-network endpoints eligible for bounded failover.
+    ///
+    /// Each endpoint retains its own TLS server name and SPKI pin. The selected
+    /// Tor/I2P/SOCKS5/direct transport is inherited from this configuration.
+    pub failover_endpoints: Vec<LightClientEndpoint>,
 }
 
 impl Default for LightClientConfig {
@@ -272,8 +539,9 @@ impl Default for LightClientConfig {
             },
             retry: RetryConfig::default(),
             connect_timeout: Duration::from_secs(30),
-            request_timeout: Duration::from_secs(120),
+            request_timeout: Duration::from_secs(180),
             allow_direct_fallback: false,
+            failover_endpoints: Vec::new(),
         }
     }
 }
@@ -348,39 +616,57 @@ impl LightClientConfig {
         self.tls.enabled = true;
         self
     }
+
+    /// Add a same-network endpoint eligible for health-checked failover.
+    pub fn with_failover_endpoint(mut self, endpoint: LightClientEndpoint) -> Self {
+        self.failover_endpoints.push(endpoint);
+        self
+    }
+
+    /// Enable the curated Pirate Chain mainnet endpoint pool.
+    ///
+    /// The primary endpoint remains authoritative when available. Alternate
+    /// endpoints inherit the selected transport, retain independent TLS host
+    /// validation, and are rejected unless their metadata and canonical anchor
+    /// match. A custom SPKI-pinned primary is intentionally left single-source.
+    pub fn with_pirate_mainnet_auto_pool(mut self) -> Self {
+        if self.transport == TransportMode::I2p
+            || self.tls.spki_pin.is_some()
+            || !self.failover_endpoints.is_empty()
+            || !is_pirate_mainnet_auto_endpoint(&self.endpoint)
+        {
+            return self;
+        }
+
+        let primary = normalize_endpoint_identity(&self.endpoint);
+        for endpoint in MAINNET_AUTO_LIGHTD_URLS {
+            if normalize_endpoint_identity(endpoint) != primary {
+                self.failover_endpoints
+                    .push(LightClientEndpoint::new(*endpoint));
+            }
+        }
+        self
+    }
+}
+
+fn normalize_endpoint_identity(endpoint: &str) -> String {
+    endpoint.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Whether an endpoint belongs to the curated Pirate Chain mainnet pool.
+pub fn is_pirate_mainnet_auto_endpoint(endpoint: &str) -> bool {
+    let endpoint = normalize_endpoint_identity(endpoint);
+    MAINNET_AUTO_LIGHTD_URLS
+        .iter()
+        .any(|candidate| normalize_endpoint_identity(candidate) == endpoint)
 }
 
 fn map_net_error(err: pirate_net::Error) -> Error {
     Error::Network(err.to_string())
 }
 
-/// Resolve the effective transport mode for a given endpoint URL.
-///
-/// Local/private endpoints (e.g. a regtest/testnet lightwalletd on
-/// `127.0.0.1` or a LAN address) are unreachable through Tor/I2P/SOCKS proxies,
-/// which would otherwise cause connections to hang until timeouts elapse. For
-/// such endpoints we always use a direct connection regardless of the
-/// configured tunnel mode. Privacy is not lost here because the destination is
-/// on the local machine/network.
-fn effective_transport_mode(endpoint_url: &str, configured: TransportMode) -> TransportMode {
-    if configured == TransportMode::Direct {
-        return configured;
-    }
-    match extract_host(endpoint_url) {
-        Some(host) if pirate_net::is_local_host(&host) => {
-            debug!(
-                "Endpoint {} is local/private; using direct transport instead of {:?}",
-                endpoint_url, configured
-            );
-            TransportMode::Direct
-        }
-        _ => configured,
-    }
-}
-
 fn build_transport_config(config: &LightClientConfig) -> Result<NetTransportConfig> {
-    let mode = effective_transport_mode(&config.endpoint, config.transport);
-    build_transport_config_from_mode(mode, config.socks5_url.as_deref())
+    build_transport_config_from_mode(config.transport, config.socks5_url.as_deref())
 }
 
 fn build_transport_config_from_mode(
@@ -403,10 +689,21 @@ fn build_transport_config_from_mode(
         None
     };
 
-    let mut tor = tor_config_from_env();
+    // Inactive tunnel preferences are not part of this transport's identity.
+    // Saving future Tor bridge settings while using Direct must not invalidate
+    // a Direct client or make its reconnect look like a stale Tor selection.
+    let mut tor = if net_mode == NetTransportMode::Tor {
+        tor_config_from_env()
+    } else {
+        NetTorConfig::default()
+    };
     tor.enabled = net_mode == NetTransportMode::Tor;
 
-    let mut i2p = i2p_config_from_env();
+    let mut i2p = if net_mode == NetTransportMode::I2p {
+        i2p_config_from_env()
+    } else {
+        NetI2pConfig::default()
+    };
     i2p.enabled = net_mode == NetTransportMode::I2p;
 
     let mut dns_config = NetDnsConfig::default();
@@ -577,6 +874,9 @@ pub fn set_tor_bridge_settings(
     bridge_lines: Vec<String>,
     transport_path: Option<String>,
 ) -> Result<()> {
+    NetTransportMode::Tor
+        .ensure_available()
+        .map_err(map_net_error)?;
     if cfg!(any(target_os = "android", target_os = "ios")) {
         let mut config = tor_config_from_env_raw();
         config.use_bridges = false;
@@ -735,21 +1035,38 @@ fn is_transport_not_ready_error(err: &Error) -> bool {
 /// Bootstrap transport early (Tor/I2P/SOCKS5) without touching wallet state.
 pub async fn bootstrap_transport(mode: TransportMode, socks5_url: Option<String>) -> Result<()> {
     let config = build_transport_config_from_mode(mode, socks5_url.as_deref())?;
-    set_desired_transport_config(config.clone());
-    let manager = GLOBAL_TRANSPORT.get_or_init(config).await?;
+    // Standalone callers can establish an initial selection, but an old
+    // queued bootstrap cannot undo a newer choice made by set_tunnel.
+    select_transport_if_unset(&config)?;
+    let manager = GLOBAL_TRANSPORT.clone().get_or_init(config.clone()).await?;
+    if desired_transport_config().as_ref() != Some(&config) {
+        return Err(Error::Cancelled);
+    }
     manager.ensure_ready().await.map_err(map_net_error)?;
+    if desired_transport_config().as_ref() != Some(&config) {
+        return Err(Error::Cancelled);
+    }
     Ok(())
 }
 
 /// Get current Tor status if transport manager is initialized.
 pub async fn tor_status() -> Option<pirate_net::TorStatus> {
-    let manager = GLOBAL_TRANSPORT.get().await?;
+    if !cfg!(feature = "embedded-tor") {
+        return Some(pirate_net::TorStatus::Error(
+            pirate_net::Error::EmbeddedTorUnavailable.to_string(),
+        ));
+    }
+    let manager = GLOBAL_TRANSPORT.clone().get().await?;
     manager.tor_status().await
 }
 
 /// Rotate Tor exit circuits by isolating future streams.
 pub async fn rotate_tor_exit() -> Result<()> {
+    NetTransportMode::Tor
+        .ensure_available()
+        .map_err(map_net_error)?;
     let manager = GLOBAL_TRANSPORT
+        .clone()
         .get()
         .await
         .ok_or_else(|| Error::Connection("Transport manager not initialized".to_string()))?;
@@ -766,10 +1083,10 @@ pub async fn fetch_spki_pin(
     socks5_url: Option<String>,
 ) -> Result<String> {
     let config = build_transport_config_from_mode(mode, socks5_url.as_deref())?;
-    let manager = GLOBAL_TRANSPORT.get_or_init(config).await?;
+    let manager = GLOBAL_TRANSPORT.clone().get_or_init(config).await?;
     let server_name = server_name.unwrap_or_else(|| host.to_string());
     manager
-        .fetch_spki_pin(host, port, &server_name)
+        .fetch_spki_pin(host.to_string(), port, server_name)
         .await
         .map_err(map_net_error)
 }
@@ -782,7 +1099,7 @@ pub async fn fetch_http_bytes(
     socks5_url: Option<String>,
 ) -> Result<Vec<u8>> {
     let config = build_transport_config_from_mode(mode, socks5_url.as_deref())?;
-    let manager = GLOBAL_TRANSPORT.get_or_init(config).await?;
+    let manager = GLOBAL_TRANSPORT.clone().get_or_init(config).await?;
     manager
         .fetch_url_bytes(&url, &headers)
         .await
@@ -791,14 +1108,18 @@ pub async fn fetch_http_bytes(
 
 /// Get current I2P status if transport manager is initialized.
 pub async fn i2p_status() -> Option<pirate_net::I2pStatus> {
-    let manager = GLOBAL_TRANSPORT.get().await?;
+    if !cfg!(feature = "embedded-i2p") {
+        return Some(pirate_net::I2pStatus::Error(
+            pirate_net::Error::EmbeddedI2pUnavailable.to_string(),
+        ));
+    }
+    let manager = GLOBAL_TRANSPORT.clone().get().await?;
     manager.i2p_status().await
 }
 
 /// Shutdown any active transport manager.
 pub async fn shutdown_transport() {
-    clear_desired_transport_config();
-    GLOBAL_TRANSPORT.shutdown().await;
+    GLOBAL_TRANSPORT.clone().shutdown().await;
 }
 
 /// Compact block data received from lightwalletd
@@ -837,6 +1158,24 @@ impl From<proto::CompactBlock> for CompactBlock {
     }
 }
 
+impl CompactBlock {
+    pub(crate) fn shielded_work_items(
+        &self,
+        sapling_work_factor: u64,
+        ironwood_work_factor: u64,
+    ) -> u64 {
+        self.transactions.iter().fold(0u64, |total, tx| {
+            total
+                .saturating_add(
+                    (tx.outputs.len() as u64).saturating_mul(sapling_work_factor.max(1)),
+                )
+                .saturating_add(
+                    (tx.actions.len() as u64).saturating_mul(ironwood_work_factor.max(1)),
+                )
+        })
+    }
+}
+
 impl From<CompactBlock> for proto::CompactBlock {
     fn from(block: CompactBlock) -> Self {
         Self {
@@ -859,6 +1198,31 @@ impl From<CompactBlock> for proto::CompactBlock {
     }
 }
 
+/// A contiguous compact-block stream chunk bounded by protobuf wire bytes.
+#[derive(Debug)]
+pub struct CompactBlockChunk {
+    /// Ordered compact blocks in this chunk.
+    pub blocks: Vec<CompactBlock>,
+    /// Exact encoded wire bytes for each corresponding block.
+    pub encoded_block_bytes: Vec<u64>,
+    /// Exact sum of protobuf `encoded_len()` values received from lightwalletd.
+    pub encoded_bytes: u64,
+    /// Endpoint that supplied this chunk.
+    pub endpoint: String,
+}
+
+impl CompactBlockChunk {
+    /// First block height in the chunk.
+    pub fn start_height(&self) -> Option<u64> {
+        self.blocks.first().map(|block| block.height)
+    }
+
+    /// Last block height in the chunk.
+    pub fn end_height(&self) -> Option<u64> {
+        self.blocks.last().map(|block| block.height)
+    }
+}
+
 /// Compact transaction
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CompactTx {
@@ -875,8 +1239,8 @@ pub struct CompactTx {
     pub spends: Vec<CompactSaplingSpend>,
     /// Sapling outputs
     pub outputs: Vec<CompactSaplingOutput>,
-    /// Orchard actions
-    pub actions: Vec<CompactOrchardAction>,
+    /// Ironwood actions
+    pub actions: Vec<CompactIronwoodAction>,
 }
 
 impl From<proto::CompactTx> for CompactTx {
@@ -898,7 +1262,7 @@ impl From<proto::CompactTx> for CompactTx {
             actions: pb
                 .actions
                 .into_iter()
-                .map(CompactOrchardAction::from)
+                .map(CompactIronwoodAction::from)
                 .collect(),
         }
     }
@@ -923,7 +1287,7 @@ impl From<CompactTx> for proto::CompactTx {
             actions: tx
                 .actions
                 .into_iter()
-                .map(proto::CompactOrchardAction::from)
+                .map(proto::CompactIronwoodAction::from)
                 .collect(),
         }
     }
@@ -979,9 +1343,9 @@ impl From<CompactSaplingOutput> for proto::CompactSaplingOutput {
     }
 }
 
-/// Compact Orchard action (for trial decryption)
+/// Compact Ironwood action (for trial decryption)
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct CompactOrchardAction {
+pub struct CompactIronwoodAction {
     /// Nullifier (32 bytes)
     pub nullifier: Vec<u8>,
     /// Note commitment (32 bytes)
@@ -994,8 +1358,8 @@ pub struct CompactOrchardAction {
     pub out_ciphertext: Vec<u8>,
 }
 
-impl From<proto::CompactOrchardAction> for CompactOrchardAction {
-    fn from(pb: proto::CompactOrchardAction) -> Self {
+impl From<proto::CompactIronwoodAction> for CompactIronwoodAction {
+    fn from(pb: proto::CompactIronwoodAction) -> Self {
         Self {
             nullifier: pb.nullifier,
             cmx: pb.cmx,
@@ -1006,8 +1370,8 @@ impl From<proto::CompactOrchardAction> for CompactOrchardAction {
     }
 }
 
-impl From<CompactOrchardAction> for proto::CompactOrchardAction {
-    fn from(action: CompactOrchardAction) -> Self {
+impl From<CompactIronwoodAction> for proto::CompactIronwoodAction {
+    fn from(action: CompactIronwoodAction) -> Self {
         Self {
             nullifier: action.nullifier,
             cmx: action.cmx,
@@ -1017,22 +1381,21 @@ impl From<CompactOrchardAction> for proto::CompactOrchardAction {
     }
 }
 
-fn estimate_compact_block_bytes(block: &CompactBlock) -> u64 {
-    let mut total = 0u64;
-    for tx in &block.transactions {
-        // Rough tx overhead (hash/index/etc.)
-        total += 100;
-        for output in &tx.outputs {
-            let ct_len = output.ciphertext.len().max(52) as u64;
-            total += 32 + 32 + ct_len;
-        }
-        for action in &tx.actions {
-            let enc_len = action.enc_ciphertext.len().max(52) as u64;
-            let out_len = action.out_ciphertext.len().max(52) as u64;
-            total += 32 + 32 + 32 + enc_len + out_len;
-        }
-    }
-    total
+async fn send_ordered_chunk(
+    sender: &mpsc::Sender<Result<CompactBlockChunk>>,
+    chunk: OrderedBlockChunk,
+    endpoint: String,
+) -> Result<()> {
+    debug_assert_eq!(chunk.blocks.len(), chunk.encoded_block_bytes.len());
+    sender
+        .send(Ok(CompactBlockChunk {
+            blocks: chunk.blocks,
+            encoded_block_bytes: chunk.encoded_block_bytes,
+            encoded_bytes: chunk.encoded_bytes,
+            endpoint,
+        }))
+        .await
+        .map_err(|_| Error::Cancelled)
 }
 
 /// Transaction broadcast result
@@ -1079,7 +1442,7 @@ impl From<proto::LightdInfo> for LightdInfo {
     }
 }
 
-/// Tree state for Sapling and Orchard note commitment trees
+/// Tree state for Sapling and Ironwood note commitment trees
 #[derive(Debug, Clone)]
 pub struct TreeState {
     /// Network name ("main" or "test")
@@ -1094,20 +1457,274 @@ pub struct TreeState {
     pub sapling_tree: String,
     /// Sapling frontier (hex-encoded string)
     pub sapling_frontier: String,
-    /// Orchard tree state (hex-encoded string, empty if Orchard not activated)
-    pub orchard_tree: String,
+    /// Ironwood tree state (hex-encoded string, empty if Ironwood is not activated)
+    pub ironwood_tree: String,
 }
 
-/// Lightwalletd gRPC client
+#[derive(Default)]
+struct EndpointPoolState {
+    probed: bool,
+    active_index: usize,
+    healthy_indices: Vec<usize>,
+    failures: HashMap<usize, u32>,
+    tips: HashMap<usize, u64>,
+    probe_latencies: HashMap<usize, Duration>,
+    channels: HashMap<usize, Channel>,
+    last_tip_refresh: Option<Instant>,
+    // Smoothed encoded block bytes/second, scoped to this transport/session.
+    delivery_rates: HashMap<String, u64>,
+}
+
+struct EndpointProbe {
+    info: LightdInfo,
+    tip: u64,
+    channel: Channel,
+    elapsed: Duration,
+}
+
+struct EndpointPoolProbeGuard {
+    inflight: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for EndpointPoolProbeGuard {
+    fn drop(&mut self) {
+        self.inflight.store(false, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
+#[derive(Clone, Debug)]
+struct HistoricalStripePlan {
+    candidate_indices: Vec<usize>,
+    end_exclusive: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StripeRange {
+    start: u64,
+    end_exclusive: u64,
+    attempt: u32,
+}
+
+enum StripeEvent {
+    Chunk {
+        worker_index: usize,
+        range: StripeRange,
+        chunk: CompactBlockChunk,
+        _permit: OwnedSemaphorePermit,
+    },
+    Complete {
+        worker_index: usize,
+    },
+    Failed {
+        worker_index: usize,
+        range: StripeRange,
+        resume_height: u64,
+        error: Error,
+    },
+}
+
+struct BufferedStripeChunk {
+    chunk: CompactBlockChunk,
+    _permit: OwnedSemaphorePermit,
+}
+
+#[derive(Default)]
+struct StripeWorkerGuard {
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl StripeWorkerGuard {
+    fn push(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.handles.push(handle);
+    }
+}
+
+impl Drop for StripeWorkerGuard {
+    fn drop(&mut self) {
+        for handle in &self.handles {
+            handle.abort();
+        }
+    }
+}
+
+fn historical_source_buffer_bytes(max_buffer_bytes: u64, source_count: usize) -> u64 {
+    let source_count = source_count.max(1) as u64;
+    (max_buffer_bytes / source_count).clamp(1, HISTORICAL_STRIPE_HANDOFF_BYTES)
+}
+
+fn should_leave_historical_striping(
+    range: StripeRange,
+    resume_height: u64,
+    worker_failures: u32,
+    max_attempts: u32,
+) -> bool {
+    resume_height < range.end_exclusive
+        && (range.attempt >= max_attempts.max(1)
+            || worker_failures >= HISTORICAL_STRIPE_SOURCE_FAILURES)
+}
+
+fn should_probe_historical_pool(transport: TransportMode, start: u64, end_exclusive: u64) -> bool {
+    transport != TransportMode::I2p
+        && end_exclusive.saturating_sub(start) >= HISTORICAL_STRIPE_MIN_BLOCKS
+}
+
+fn preferred_active_endpoint(
+    healthy_indices: &[usize],
+    tips: &HashMap<usize, u64>,
+    probe_latencies: &HashMap<usize, Duration>,
+) -> Option<usize> {
+    let highest_tip = healthy_indices
+        .iter()
+        .filter_map(|index| tips.get(index).copied())
+        .max()?;
+    if healthy_indices.contains(&0)
+        && tips
+            .get(&0)
+            .is_some_and(|tip| tip.saturating_add(HISTORICAL_STRIPE_MAX_TIP_LAG) >= highest_tip)
+    {
+        return Some(0);
+    }
+
+    healthy_indices.iter().copied().max_by(|left, right| {
+        tips.get(left)
+            .copied()
+            .unwrap_or_default()
+            .cmp(&tips.get(right).copied().unwrap_or_default())
+            .then_with(|| {
+                probe_latencies
+                    .get(right)
+                    .copied()
+                    .unwrap_or(Duration::MAX)
+                    .cmp(&probe_latencies.get(left).copied().unwrap_or(Duration::MAX))
+            })
+    })
+}
+
+fn highest_tip_endpoint(
+    healthy_indices: &[usize],
+    tips: &HashMap<usize, u64>,
+    probe_latencies: &HashMap<usize, Duration>,
+) -> Option<(usize, u64)> {
+    healthy_indices
+        .iter()
+        .filter_map(|index| tips.get(index).copied().map(|tip| (*index, tip)))
+        .max_by(|(left_index, left_tip), (right_index, right_tip)| {
+            left_tip.cmp(right_tip).then_with(|| {
+                probe_latencies
+                    .get(right_index)
+                    .copied()
+                    .unwrap_or(Duration::MAX)
+                    .cmp(
+                        &probe_latencies
+                            .get(left_index)
+                            .copied()
+                            .unwrap_or(Duration::MAX),
+                    )
+            })
+        })
+}
+
+fn eligible_candidate_order(state: &EndpointPoolState, minimum_tip: u64) -> Vec<usize> {
+    let has_validated_pool = state.probed;
+    let mut candidates = if has_validated_pool {
+        state.healthy_indices.clone()
+    } else {
+        vec![0]
+    };
+    if let Some(active_position) = candidates
+        .iter()
+        .position(|index| *index == state.active_index)
+    {
+        candidates.rotate_left(active_position);
+    }
+    if has_validated_pool {
+        candidates.retain(|index| state.tips.get(index).is_some_and(|tip| *tip >= minimum_tip));
+    }
+    candidates
+}
+
+fn validate_compact_cache_tip(
+    info: &proto::LightdInfo,
+    advertised_tip: &BlockId,
+    compact_tip: &proto::CompactBlock,
+) -> Result<()> {
+    if advertised_tip.height == 0 {
+        return Err(Error::Connection(
+            "lightwalletd compact cache reported an empty tip".to_string(),
+        ));
+    }
+    if advertised_tip.hash.len() != 32 {
+        return Err(Error::Connection(format!(
+            "lightwalletd compact-cache tip hash is {} bytes, expected 32",
+            advertised_tip.hash.len()
+        )));
+    }
+
+    let reported_network_height = info.block_height.max(info.estimated_height);
+    if reported_network_height > 0
+        && advertised_tip
+            .height
+            .saturating_add(COMPACT_CACHE_MAX_NODE_LAG)
+            < reported_network_height
+    {
+        return Err(Error::Connection(format!(
+            "lightwalletd compact cache is not ready: tip {} trails reported network height {}",
+            advertised_tip.height, reported_network_height
+        )));
+    }
+    if compact_tip.height != advertised_tip.height {
+        return Err(Error::Connection(format!(
+            "lightwalletd returned compact block {} for advertised tip {}",
+            compact_tip.height, advertised_tip.height
+        )));
+    }
+    if compact_tip.hash.len() != 32 {
+        return Err(Error::Connection(format!(
+            "lightwalletd compact block hash is {} bytes, expected 32",
+            compact_tip.hash.len()
+        )));
+    }
+    if compact_tip.hash != advertised_tip.hash {
+        return Err(Error::Connection(
+            "lightwalletd compact block does not match its advertised tip hash".to_string(),
+        ));
+    }
+    if compact_tip.prev_hash.len() != 32 {
+        return Err(Error::Connection(format!(
+            "lightwalletd compact block previous hash is {} bytes, expected 32",
+            compact_tip.prev_hash.len()
+        )));
+    }
+
+    Ok(())
+}
+
+/// Lightwalletd gRPC client.
 ///
-/// Provides methods to:
-/// - Query latest block height
-/// - Stream compact blocks in ranges
-/// - Broadcast transactions
+/// Provides tip queries, bounded compact-block streams, endpoint failover, and
+/// transaction broadcast through the configured privacy transport.
 pub struct LightClient {
     config: LightClientConfig,
+    transport_generation: u64,
     channel: Arc<Mutex<Option<Channel>>>,
+    endpoint_pool: Arc<RwLock<EndpointPoolState>>,
+    endpoint_pool_probe_inflight: Arc<AtomicBool>,
+    endpoint_pool_probe_notify: Arc<Notify>,
+    subtree_root_capabilities: Arc<StdRwLock<HashMap<(String, i32), SubtreeRootCapability>>>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubtreeRootCapability {
+    Available,
+    RetryAfter(Instant),
+}
+
+const SUBTREE_ROOT_TRANSIENT_RETRY: Duration = Duration::from_secs(60);
+const SUBTREE_ROOT_TIMEOUT_RETRY: Duration = Duration::from_secs(10 * 60);
+const SUBTREE_ROOT_UNSUPPORTED_RETRY: Duration = Duration::from_secs(24 * 60 * 60);
+const REDUNDANT_BROADCAST_MAX_ALTERNATES: usize = 2;
 
 /// Full transaction payload returned by lightwalletd.
 #[derive(Debug, Clone)]
@@ -1141,14 +1758,19 @@ impl LightClient {
 
     /// Create new client with default configuration
     ///
-    /// Default: uses DEFAULT_LIGHTD_URL via Tor (TLS disabled unless enabled in config)
+    /// Default: uses the TLS-enabled DEFAULT_LIGHTD_URL via Tor.
     pub fn new(endpoint: String) -> Self {
         Self {
             config: LightClientConfig {
                 endpoint,
                 ..Default::default()
             },
+            transport_generation: GLOBAL_TRANSPORT.generation(),
             channel: Arc::new(Mutex::new(None)),
+            endpoint_pool: Arc::new(RwLock::new(EndpointPoolState::default())),
+            endpoint_pool_probe_inflight: Arc::new(AtomicBool::new(false)),
+            endpoint_pool_probe_notify: Arc::new(Notify::new()),
+            subtree_root_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
         }
     }
 
@@ -1156,7 +1778,12 @@ impl LightClient {
     pub fn with_config(config: LightClientConfig) -> Self {
         Self {
             config,
+            transport_generation: GLOBAL_TRANSPORT.generation(),
             channel: Arc::new(Mutex::new(None)),
+            endpoint_pool: Arc::new(RwLock::new(EndpointPoolState::default())),
+            endpoint_pool_probe_inflight: Arc::new(AtomicBool::new(false)),
+            endpoint_pool_probe_notify: Arc::new(Notify::new()),
+            subtree_root_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
         }
     }
 
@@ -1168,7 +1795,12 @@ impl LightClient {
                 retry: retry_config,
                 ..Default::default()
             },
+            transport_generation: GLOBAL_TRANSPORT.generation(),
             channel: Arc::new(Mutex::new(None)),
+            endpoint_pool: Arc::new(RwLock::new(EndpointPoolState::default())),
+            endpoint_pool_probe_inflight: Arc::new(AtomicBool::new(false)),
+            endpoint_pool_probe_notify: Arc::new(Notify::new()),
+            subtree_root_capabilities: Arc::new(StdRwLock::new(HashMap::new())),
         }
     }
 
@@ -1182,6 +1814,767 @@ impl LightClient {
         self.config.transport
     }
 
+    fn ensure_selected_transport(&self) -> Result<()> {
+        GLOBAL_TRANSPORT.ensure_generation(self.transport_generation)?;
+        let requested = build_transport_config(&self.config)?;
+        if desired_transport_config()
+            .as_ref()
+            .is_some_and(|selected| selected != &requested)
+        {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Whether this client has explicitly configured failover endpoints.
+    pub fn has_failover_endpoints(&self) -> bool {
+        !self.config.failover_endpoints.is_empty()
+    }
+
+    pub(crate) async fn endpoint_pool_is_probed(&self) -> bool {
+        Arc::clone(&self.endpoint_pool).read_owned().await.probed
+    }
+
+    fn endpoint_candidate(&self, index: usize) -> Option<LightClientEndpoint> {
+        if index == 0 {
+            return Some(LightClientEndpoint {
+                endpoint: self.config.endpoint.clone(),
+                tls: self.config.tls.clone(),
+            });
+        }
+        self.config.failover_endpoints.get(index - 1).cloned()
+    }
+
+    fn candidate_client(&self, index: usize) -> Option<Self> {
+        let candidate = self.endpoint_candidate(index)?;
+        let mut config = self.config.clone();
+        config.endpoint = candidate.endpoint;
+        config.tls = candidate.tls;
+        config.failover_endpoints.clear();
+        config.retry.max_attempts = 1;
+        Some(Self {
+            config,
+            transport_generation: self.transport_generation,
+            channel: Arc::new(Mutex::new(None)),
+            endpoint_pool: Arc::clone(&self.endpoint_pool),
+            endpoint_pool_probe_inflight: Arc::clone(&self.endpoint_pool_probe_inflight),
+            endpoint_pool_probe_notify: Arc::clone(&self.endpoint_pool_probe_notify),
+            subtree_root_capabilities: Arc::clone(&self.subtree_root_capabilities),
+        })
+    }
+
+    async fn connected_candidate_client(&self, index: usize) -> Option<Self> {
+        self.ensure_selected_transport().ok()?;
+        // A stripe worker is already bound to one validated endpoint. Its
+        // shared pool indices belong to the parent, not its local index zero.
+        if !self.has_failover_endpoints() {
+            return if index == 0 && self.channel.lock().await.is_some() {
+                Some(self.clone())
+            } else {
+                None
+            };
+        }
+        let candidate = self.endpoint_candidate(index)?;
+        let pooled_channel = Arc::clone(&self.endpoint_pool)
+            .read_owned()
+            .await
+            .channels
+            .get(&index)
+            .cloned();
+        let channel = match pooled_channel {
+            Some(channel) => channel,
+            None if index == 0 && !self.endpoint_pool_is_probed().await => {
+                Arc::clone(&self.channel).lock_owned().await.clone()?
+            }
+            None => return None,
+        };
+        let mut config = self.config.clone();
+        config.endpoint = candidate.endpoint;
+        config.tls = candidate.tls;
+        config.failover_endpoints.clear();
+        config.retry.max_attempts = 1;
+        Some(Self {
+            config,
+            transport_generation: self.transport_generation,
+            channel: Arc::new(Mutex::new(Some(channel))),
+            endpoint_pool: Arc::clone(&self.endpoint_pool),
+            endpoint_pool_probe_inflight: Arc::clone(&self.endpoint_pool_probe_inflight),
+            endpoint_pool_probe_notify: Arc::clone(&self.endpoint_pool_probe_notify),
+            subtree_root_capabilities: Arc::clone(&self.subtree_root_capabilities),
+        })
+    }
+
+    fn endpoint_count(&self) -> usize {
+        1usize.saturating_add(self.config.failover_endpoints.len())
+    }
+
+    async fn probe_candidate(
+        config: LightClientConfig,
+        generation: u64,
+    ) -> Result<(LightdInfo, u64, Channel)> {
+        let channel = Self::try_connect_for_probe(config, generation).await?;
+        let (info, tip) = Self::probe_connected_candidate(channel.clone()).await?;
+        Ok((info, tip, channel))
+    }
+
+    async fn probe_connected_candidate(channel: Channel) -> Result<(LightdInfo, u64)> {
+        let mut client = CompactTxStreamerClient::new(channel.clone());
+        let info = client
+            .get_lightd_info(tonic::Request::new(Empty {}))
+            .await?
+            .into_inner();
+        let tip = client
+            .get_latest_block(tonic::Request::new(ChainSpec {
+                network: String::new(),
+            }))
+            .await?
+            .into_inner();
+        let tip_block = client
+            .get_block(tonic::Request::new(BlockId {
+                height: tip.height,
+                hash: Vec::new(),
+            }))
+            .await?
+            .into_inner();
+        validate_compact_cache_tip(&info, &tip, &tip_block)?;
+        Ok((LightdInfo::from(info), tip.height))
+    }
+
+    async fn probe_candidate_anchor(channel: Channel, height: u32) -> Result<CompactBlock> {
+        let mut client = CompactTxStreamerClient::new(channel);
+        let response = client
+            .get_block(tonic::Request::new(BlockId {
+                height: u64::from(height),
+                hash: Vec::new(),
+            }))
+            .await?;
+        Ok(CompactBlock::from(response.into_inner()))
+    }
+
+    /// Probe configured endpoints through the selected transport and retain only
+    /// candidates that match a canonical endpoint at a common chain anchor.
+    pub async fn probe_endpoints(&self) -> Vec<EndpointHealth> {
+        self.clone().probe_endpoints_owned(None).await
+    }
+
+    fn endpoint_probe_timeout(&self) -> Duration {
+        match self.config.transport {
+            TransportMode::Direct => Duration::from_secs(12),
+            TransportMode::Tor | TransportMode::I2p | TransportMode::Socks5 => {
+                Duration::from_secs(35)
+            }
+        }
+    }
+
+    fn report_endpoint_pool_health(health: &[EndpointHealth]) {
+        let healthy = health.iter().filter(|endpoint| endpoint.healthy).count();
+        write_endpoint_pool_debug_event(
+            "log_endpoint_pool_validated",
+            "endpoint pool validation completed",
+            &format!(r#"{{"healthy":{},"total":{}}}"#, healthy, health.len()),
+        );
+        if healthy > 0 {
+            info!(
+                healthy,
+                total = health.len(),
+                "Validated canonical lightwalletd endpoint pool"
+            );
+        } else {
+            warn!(
+                total = health.len(),
+                "No canonical lightwalletd alternate passed validation"
+            );
+        }
+    }
+
+    async fn start_endpoint_pool_probe(&self) -> bool {
+        self.start_endpoint_pool_probe_inner(false).await
+    }
+
+    async fn start_endpoint_pool_probe_inner(&self, refresh: bool) -> bool {
+        if !self.has_failover_endpoints() || (!refresh && self.endpoint_pool_is_probed().await) {
+            return false;
+        }
+        if self
+            .endpoint_pool_probe_inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+
+        // The pool may have completed between the first check and acquiring
+        // ownership of the single-flight probe.
+        if !refresh && self.endpoint_pool_is_probed().await {
+            self.endpoint_pool_probe_inflight
+                .store(false, Ordering::Release);
+            self.endpoint_pool_probe_notify.notify_waiters();
+            return false;
+        }
+
+        let pool_client = self.clone();
+        let guard = EndpointPoolProbeGuard {
+            inflight: Arc::clone(&self.endpoint_pool_probe_inflight),
+            notify: Arc::clone(&self.endpoint_pool_probe_notify),
+        };
+        tokio::spawn(async move {
+            let _guard = guard;
+            let health = pool_client.probe_endpoints_owned(None).await;
+            Self::report_endpoint_pool_health(&health);
+        });
+        true
+    }
+
+    pub(crate) async fn start_historical_endpoint_pool_probe(
+        &self,
+        start: u64,
+        end_exclusive: u64,
+    ) -> bool {
+        if !should_probe_historical_pool(self.config.transport, start, end_exclusive) {
+            return false;
+        }
+        self.start_endpoint_pool_probe().await
+    }
+
+    pub(crate) async fn prepare_subtree_root_routing(&self) {
+        if !self.has_failover_endpoints() || self.endpoint_pool_is_probed().await {
+            return;
+        }
+
+        self.start_endpoint_pool_probe().await;
+        self.wait_for_endpoint_pool_probe().await;
+    }
+
+    async fn wait_for_endpoint_pool_probe(&self) {
+        let completion_timeout = self
+            .endpoint_probe_timeout()
+            .saturating_mul(2)
+            .saturating_add(Duration::from_secs(1));
+        let deadline = Instant::now() + completion_timeout;
+
+        loop {
+            let notified = self.endpoint_pool_probe_notify.notified();
+            if !self.endpoint_pool_probe_inflight.load(Ordering::Acquire) {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
+                warn!(
+                    timeout = ?completion_timeout,
+                    "Timed out waiting for lightwalletd endpoint pool validation"
+                );
+                return;
+            }
+        }
+    }
+
+    async fn probe_endpoints_owned(
+        self,
+        skipped_primary_reason: Option<String>,
+    ) -> Vec<EndpointHealth> {
+        let endpoint_count = self.endpoint_count();
+        let probe_timeout = self.endpoint_probe_timeout();
+        let mut probes: Vec<Option<EndpointProbe>> = std::iter::repeat_with(|| None)
+            .take(endpoint_count)
+            .collect();
+        let mut health = (0..endpoint_count)
+            .filter_map(|index| {
+                self.endpoint_candidate(index)
+                    .map(|candidate| EndpointHealth {
+                        endpoint: candidate.endpoint,
+                        healthy: false,
+                        tip_height: None,
+                        latency_ms: None,
+                        reason: Some("endpoint has not completed validation".to_string()),
+                    })
+            })
+            .collect::<Vec<_>>();
+        if let Some(reason) = skipped_primary_reason.as_ref() {
+            health[0].reason = Some(reason.clone());
+        }
+        let mut pending_probes = FuturesUnordered::new();
+        for index in 0..endpoint_count {
+            if index == 0 && skipped_primary_reason.is_some() {
+                continue;
+            }
+            let Some(candidate) = self.candidate_client(index) else {
+                continue;
+            };
+            pending_probes.push(async move {
+                let started = Instant::now();
+                let result = tokio::time::timeout(
+                    probe_timeout,
+                    Self::probe_candidate(candidate.config, candidate.transport_generation),
+                )
+                .await;
+                (index, started.elapsed(), result)
+            });
+        }
+        while let Some((index, elapsed, result)) = pending_probes.next().await {
+            match result {
+                Ok(Ok((info, tip, channel))) => {
+                    probes[index] = Some(EndpointProbe {
+                        info,
+                        tip,
+                        channel,
+                        elapsed,
+                    });
+                    health[index].tip_height = Some(tip);
+                    health[index].reason = None;
+                }
+                Ok(Err(error)) => health[index].reason = Some(error.to_string()),
+                Err(_) => {
+                    health[index].reason =
+                        Some(format!("health probe timed out after {:?}", probe_timeout));
+                }
+            }
+        }
+
+        let Some(reference_index) = probes
+            .first()
+            .is_some_and(Option::is_some)
+            .then_some(0)
+            .or_else(|| probes.iter().position(Option::is_some))
+        else {
+            let mut state = Arc::clone(&self.endpoint_pool).write_owned().await;
+            state.probed = true;
+            state.active_index = 0;
+            state.healthy_indices.clear();
+            state.tips.clear();
+            state.probe_latencies.clear();
+            state.channels.clear();
+            state.last_tip_refresh = None;
+            return health;
+        };
+        let (reference_info, reference_tip) = {
+            let reference = probes[reference_index]
+                .as_ref()
+                .expect("reference endpoint exists");
+            (reference.info.clone(), reference.tip)
+        };
+
+        let mut metadata_matches = vec![false; endpoint_count];
+        for (index, probe) in probes.iter().enumerate() {
+            let Some(probe) = probe else {
+                continue;
+            };
+            let matches = probe
+                .info
+                .chain_name
+                .eq_ignore_ascii_case(&reference_info.chain_name)
+                && probe.info.sapling_activation_height == reference_info.sapling_activation_height
+                && (probe.tip != reference_tip
+                    || probe.info.consensus_branch_id == reference_info.consensus_branch_id);
+            metadata_matches[index] = matches;
+            if !matches {
+                health[index].reason =
+                    Some("server chain metadata differs from canonical reference".to_string());
+            }
+        }
+
+        let common_anchor = probes
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| metadata_matches[*index])
+            .filter_map(|(_, probe)| probe.as_ref().map(|probe| probe.tip))
+            .min()
+            .unwrap_or(reference_tip)
+            .saturating_sub(10);
+        let common_anchor_u32 = u32::try_from(common_anchor).unwrap_or(u32::MAX);
+        let mut anchor_hashes: Vec<Option<Vec<u8>>> = std::iter::repeat_with(|| None)
+            .take(endpoint_count)
+            .collect();
+        let mut pending_anchors = FuturesUnordered::new();
+        for index in 0..endpoint_count {
+            if !metadata_matches[index] {
+                continue;
+            }
+            let Some(channel) = probes[index].as_ref().map(|probe| probe.channel.clone()) else {
+                continue;
+            };
+            pending_anchors.push(async move {
+                let started = Instant::now();
+                let result = tokio::time::timeout(
+                    probe_timeout,
+                    Self::probe_candidate_anchor(channel, common_anchor_u32),
+                )
+                .await;
+                (index, started.elapsed(), result)
+            });
+        }
+        while let Some((index, elapsed, result)) = pending_anchors.next().await {
+            if let Some(probe) = probes[index].as_mut() {
+                probe.elapsed = probe.elapsed.saturating_add(elapsed);
+            }
+            match result {
+                Ok(Ok(block)) => anchor_hashes[index] = Some(block.hash),
+                Ok(Err(error)) => health[index].reason = Some(error.to_string()),
+                Err(_) => {
+                    health[index].reason = Some(format!(
+                        "canonical anchor probe timed out after {:?}",
+                        probe_timeout
+                    ));
+                }
+            }
+        }
+
+        let canonical_anchor = if let Some(primary) = anchor_hashes.first().and_then(Clone::clone) {
+            Some(primary)
+        } else {
+            let mut counts = HashMap::<Vec<u8>, usize>::new();
+            for hash in anchor_hashes.iter().flatten() {
+                *counts.entry(hash.clone()).or_default() += 1;
+            }
+            let responding = counts.values().sum::<usize>();
+            counts
+                .into_iter()
+                .max_by_key(|(_, count)| *count)
+                .filter(|(_, count)| responding <= 1 || count.saturating_mul(2) > responding)
+                .map(|(hash, _)| hash)
+        };
+
+        for index in 0..endpoint_count {
+            if !metadata_matches[index] {
+                continue;
+            }
+            match (&canonical_anchor, &anchor_hashes[index]) {
+                (Some(canonical), Some(candidate)) if candidate == canonical => {
+                    health[index].healthy = true;
+                    health[index].reason = None;
+                }
+                (Some(_), Some(_)) => {
+                    health[index].reason = Some(format!(
+                        "server block hash differs at canonical height {}",
+                        common_anchor
+                    ));
+                }
+                (None, _) => {
+                    health[index].reason = Some(format!(
+                        "no majority block hash at canonical height {}",
+                        common_anchor
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        let mut healthy_indices = health
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| entry.healthy.then_some(index))
+            .collect::<Vec<_>>();
+        let tips = probes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, probe)| probe.as_ref().map(|probe| (index, probe.tip)))
+            .collect::<HashMap<_, _>>();
+        let probe_latencies = probes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, probe)| probe.as_ref().map(|probe| (index, probe.elapsed)))
+            .collect::<HashMap<_, _>>();
+        let active_index = preferred_active_endpoint(&healthy_indices, &tips, &probe_latencies);
+        for (index, entry) in health.iter_mut().enumerate() {
+            entry.latency_ms = probe_latencies
+                .get(&index)
+                .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+        }
+        if let Some(channel) = active_index
+            .and_then(|index| probes[index].as_ref())
+            .map(|probe| probe.channel.clone())
+        {
+            *Arc::clone(&self.channel).lock_owned().await = Some(channel);
+        }
+        healthy_indices.sort_by_key(|index| {
+            probes[*index]
+                .as_ref()
+                .map(|probe| probe.elapsed)
+                .unwrap_or(Duration::MAX)
+        });
+        let mut state = Arc::clone(&self.endpoint_pool).write_owned().await;
+        state.probed = true;
+        state.active_index = active_index.unwrap_or(0);
+        state.healthy_indices = healthy_indices;
+        state.tips = tips;
+        state.probe_latencies = probe_latencies;
+        state.last_tip_refresh = Some(Instant::now());
+        state.channels = probes
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, probe)| {
+                health
+                    .get(index)
+                    .is_some_and(|entry| entry.healthy)
+                    .then(|| probe.map(|probe| (index, probe.channel)))
+                    .flatten()
+            })
+            .collect();
+        health
+    }
+
+    /// Return the endpoint currently selected by the validated pool.
+    pub async fn active_endpoint(&self) -> String {
+        let active_index = self.endpoint_pool.read().await.active_index;
+        self.endpoint_candidate(active_index)
+            .map(|candidate| candidate.endpoint)
+            .unwrap_or_else(|| self.config.endpoint.clone())
+    }
+
+    fn endpoint_tip_refresh_timeout(&self) -> Duration {
+        match self.config.transport {
+            TransportMode::Direct => Duration::from_secs(3),
+            TransportMode::Tor | TransportMode::Socks5 => Duration::from_secs(8),
+            TransportMode::I2p => Duration::from_secs(12),
+        }
+    }
+
+    async fn canonical_pool_tip(&self, force_refresh: bool) -> Option<u64> {
+        self.ensure_selected_transport().ok()?;
+        if !self.has_failover_endpoints() {
+            return None;
+        }
+
+        let now = Instant::now();
+        let refresh_candidates = {
+            let mut state = self.endpoint_pool.write().await;
+            if !state.probed || state.healthy_indices.is_empty() {
+                return None;
+            }
+            let refresh_due = force_refresh
+                || state.last_tip_refresh.is_none_or(|last_refresh| {
+                    now.saturating_duration_since(last_refresh)
+                        >= ENDPOINT_POOL_TIP_REFRESH_INTERVAL
+                });
+            if refresh_due {
+                state.last_tip_refresh = Some(now);
+                state
+                    .healthy_indices
+                    .iter()
+                    .filter_map(|index| {
+                        state
+                            .channels
+                            .get(index)
+                            .cloned()
+                            .map(|channel| (*index, channel))
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
+        };
+
+        let refresh_attempted = !refresh_candidates.is_empty();
+        let refresh_total = refresh_candidates.len();
+        let mut observations = Vec::with_capacity(refresh_total);
+        if refresh_attempted {
+            let timeout = self.endpoint_tip_refresh_timeout();
+            let mut pending = FuturesUnordered::new();
+            for (index, channel) in refresh_candidates {
+                pending.push(async move {
+                    let mut client = CompactTxStreamerClient::new(channel);
+                    let result = tokio::time::timeout(
+                        timeout,
+                        client.get_latest_block(tonic::Request::new(ChainSpec {
+                            network: String::new(),
+                        })),
+                    )
+                    .await;
+                    (index, result)
+                });
+            }
+            while let Some((index, result)) = pending.next().await {
+                if let Ok(Ok(response)) = result {
+                    observations.push((index, response.into_inner().height));
+                }
+            }
+
+            if observations.is_empty() {
+                write_endpoint_pool_debug_event(
+                    "log_endpoint_pool_tip_refresh_failed",
+                    "endpoint pool tip refresh returned no usable responses",
+                    &format!(r#"{{"total":{}}}"#, refresh_total),
+                );
+                return None;
+            }
+
+            let mut state = self.endpoint_pool.write().await;
+            let healthy_indices = state.healthy_indices.clone();
+            for index in healthy_indices {
+                state.tips.remove(&index);
+            }
+            for (index, tip) in &observations {
+                if state.healthy_indices.contains(index) {
+                    state.tips.insert(*index, *tip);
+                }
+            }
+        }
+
+        let selected = {
+            let state = self.endpoint_pool.read().await;
+            highest_tip_endpoint(&state.healthy_indices, &state.tips, &state.probe_latencies)
+                .map(|(index, tip)| (tip, state.channels.get(&index).cloned()))
+        };
+        let (tip, channel) = selected?;
+        if let Some(channel) = channel {
+            *Arc::clone(&self.channel).lock_owned().await = Some(channel);
+        }
+
+        if refresh_attempted {
+            write_endpoint_pool_debug_event(
+                "log_endpoint_pool_tips_refreshed",
+                "endpoint pool tips refreshed",
+                &format!(
+                    r#"{{"responded":{},"total":{},"highest":{}}}"#,
+                    observations.len(),
+                    refresh_total,
+                    tip
+                ),
+            );
+        }
+        Some(tip)
+    }
+
+    async fn candidate_order(&self, minimum_tip: u64) -> Vec<usize> {
+        if !self.has_failover_endpoints() {
+            return vec![0];
+        }
+        let candidates = {
+            let state = self.endpoint_pool.read().await;
+            let mut candidates = eligible_candidate_order(&state, minimum_tip);
+            self.rank_block_sources(&state, &mut candidates);
+            candidates
+        };
+        if !candidates.is_empty() || !self.has_failover_endpoints() {
+            return candidates;
+        }
+
+        // Endpoint validation proves chain identity, but its tip heights are
+        // only snapshots. Refresh those already-validated channels when a new
+        // target advances beyond the snapshot so the tail cannot deadlock one
+        // block behind the chain.
+        let _ = self.canonical_pool_tip(true).await;
+        let state = self.endpoint_pool.read().await;
+        let mut candidates = eligible_candidate_order(&state, minimum_tip);
+        self.rank_block_sources(&state, &mut candidates);
+        candidates
+    }
+
+    async fn historical_stripe_plan(
+        &self,
+        start: u64,
+        end_exclusive: u64,
+    ) -> Option<HistoricalStripePlan> {
+        if !self.has_failover_endpoints()
+            || self.config.transport == TransportMode::I2p
+            || end_exclusive.saturating_sub(start) < HISTORICAL_STRIPE_MIN_BLOCKS
+        {
+            return None;
+        }
+
+        let state = self.endpoint_pool.read().await;
+        if !state.probed || state.healthy_indices.len() < 2 {
+            return None;
+        }
+        let highest_tip = state.tips.values().copied().max()?;
+        let max_sources = match self.config.transport {
+            TransportMode::Direct => HISTORICAL_STRIPE_MAX_SOURCES,
+            TransportMode::Tor | TransportMode::Socks5 => 2,
+            TransportMode::I2p => 1,
+        };
+        let mut candidate_indices = state
+            .healthy_indices
+            .iter()
+            .copied()
+            .filter(|index| {
+                state.failures.get(index).copied().unwrap_or_default()
+                    < HISTORICAL_STRIPE_SOURCE_FAILURES
+            })
+            .filter(|index| {
+                state.tips.get(index).is_some_and(|tip| {
+                    tip.saturating_add(HISTORICAL_STRIPE_MAX_TIP_LAG) >= highest_tip
+                        && *tip >= start
+                })
+            })
+            .collect::<Vec<_>>();
+        candidate_indices.sort_by_key(|index| {
+            state
+                .probe_latencies
+                .get(index)
+                .copied()
+                .unwrap_or(Duration::MAX)
+        });
+        self.rank_block_sources(&state, &mut candidate_indices);
+        candidate_indices.truncate(max_sources);
+        if candidate_indices.len() < 2 {
+            return None;
+        }
+
+        let stable_tip = candidate_indices
+            .iter()
+            .filter_map(|index| state.tips.get(index).copied())
+            .min()?;
+        let stable_end_exclusive = end_exclusive.min(
+            stable_tip
+                .saturating_sub(HISTORICAL_STRIPE_TIP_MARGIN)
+                .saturating_add(1),
+        );
+        if stable_end_exclusive.saturating_sub(start) < HISTORICAL_STRIPE_MIN_BLOCKS {
+            return None;
+        }
+
+        Some(HistoricalStripePlan {
+            candidate_indices,
+            end_exclusive: stable_end_exclusive,
+        })
+    }
+
+    fn rank_block_sources(&self, state: &EndpointPoolState, candidates: &mut [usize]) {
+        candidates.sort_by_key(|index| {
+            let rate = self
+                .endpoint_candidate(*index)
+                .and_then(|candidate| state.delivery_rates.get(&candidate.endpoint).copied())
+                .unwrap_or(0);
+            (
+                state.failures.get(index).copied().unwrap_or(0),
+                std::cmp::Reverse(rate),
+            )
+        });
+    }
+
+    async fn record_block_delivery(&self, bytes: u64, elapsed: Duration) {
+        if bytes == 0 {
+            return;
+        }
+        let rate = (u128::from(bytes) * 1_000_000_000 / elapsed.as_nanos().max(1))
+            .min(u128::from(u64::MAX)) as u64;
+        let mut state = self.endpoint_pool.write().await;
+        let previous = state
+            .delivery_rates
+            .entry(self.endpoint().to_string())
+            .or_insert(rate);
+        // Smooth actual network delivery, excluding downstream scanning and
+        // bounded-channel backpressure. Never benchmark using wallet data.
+        *previous = ((u128::from(*previous) * 3 + u128::from(rate)) / 4) as u64;
+    }
+
+    async fn record_candidate_success(&self, index: usize) {
+        if !self.has_failover_endpoints() {
+            return;
+        }
+        let mut state = self.endpoint_pool.write().await;
+        state.active_index = index;
+        state.failures.remove(&index);
+    }
+
+    async fn record_candidate_failure(&self, index: usize) {
+        if !self.has_failover_endpoints() {
+            return;
+        }
+        let mut state = self.endpoint_pool.write().await;
+        let failures = state.failures.entry(index).or_insert(0);
+        *failures = failures.saturating_add(1);
+    }
+
     /// Check if client is connected
     pub fn is_connected(&self) -> bool {
         // Channel exists (actual connectivity tested on RPC call)
@@ -1191,21 +2584,68 @@ impl LightClient {
             .unwrap_or(false)
     }
 
-    /// Connect to lightwalletd server with retry
+    /// Connect to a validated Auto pool, or retry the explicitly selected server.
     pub async fn connect(&self) -> Result<()> {
+        // Unsupported transports are a build capability error, not a transient
+        // server failure. Reject before retries, probes, DNS or any connection.
+        build_transport_config(&self.config)?
+            .mode
+            .ensure_available()
+            .map_err(map_net_error)?;
+        self.ensure_selected_transport()?;
+        if self.has_failover_endpoints() && self.config.tls.spki_pin.is_none() {
+            // Initialize the selected transport once before concurrent probes.
+            // Probe channels reuse it and cannot silently switch transport.
+            let transport_config = build_transport_config(&self.config)?;
+            GLOBAL_TRANSPORT
+                .clone()
+                .get_or_init_for_generation(transport_config, self.transport_generation)
+                .await?;
+            // Every candidate gets one bounded readiness probe. A dead primary
+            // must not consume its retry budget before alternates even start.
+            let health = self.clone().probe_endpoints_owned(None).await;
+            self.ensure_selected_transport()?;
+            Self::report_endpoint_pool_health(&health);
+            if health.iter().any(|endpoint| endpoint.healthy) {
+                info!(
+                    healthy = health.iter().filter(|endpoint| endpoint.healthy).count(),
+                    total = health.len(),
+                    "Connected to canonical lightwalletd endpoint pool"
+                );
+                return Ok(());
+            }
+            return Err(Error::Connection(
+                "no canonical lightwalletd endpoint in the configured pool is available"
+                    .to_string(),
+            ));
+        }
+
+        self.clone().connect_single_endpoint().await
+    }
+
+    async fn connect_single_endpoint(self) -> Result<()> {
+        let LightClient {
+            config,
+            transport_generation,
+            channel: channel_state,
+            ..
+        } = self;
         let mut attempt = 0;
-        let mut backoff = self.config.retry.initial_backoff;
+        let mut backoff = config.retry.initial_backoff;
 
         loop {
-            match self.try_connect().await {
+            match Self::try_connect(config.clone(), true, transport_generation).await {
                 Ok(channel) => {
-                    info!("Connected to lightwalletd at {}", self.config.endpoint);
-                    *self.channel.lock().await = Some(channel);
+                    info!("Connected to lightwalletd at {}", config.endpoint);
+                    *channel_state.lock_owned().await = Some(channel);
                     return Ok(());
                 }
                 Err(e) => {
+                    if matches!(e, Error::Cancelled) {
+                        return Err(e);
+                    }
                     attempt += 1;
-                    if attempt >= self.config.retry.max_attempts {
+                    if attempt >= config.retry.max_attempts {
                         error!("Failed to connect after {} attempts: {}", attempt, e);
                         return Err(e);
                     }
@@ -1219,10 +2659,9 @@ impl LightClient {
 
                     backoff = std::cmp::min(
                         Duration::from_millis(
-                            (backoff.as_millis() as f64 * self.config.retry.backoff_multiplier)
-                                as u64,
+                            (backoff.as_millis() as f64 * config.retry.backoff_multiplier) as u64,
                         ),
-                        self.config.retry.max_backoff,
+                        config.retry.max_backoff,
                     );
                 }
             }
@@ -1232,38 +2671,14 @@ impl LightClient {
     /// Disconnect from server
     pub async fn disconnect(&self) {
         *self.channel.lock().await = None;
+        // Retained Auto-pool channels can otherwise resurrect the old
+        // transport on the next cached-tip read or failover attempt.
+        *self.endpoint_pool.write().await = EndpointPoolState::default();
         info!("Disconnected from lightwalletd");
     }
 
-    async fn try_connect(&self) -> Result<Channel> {
-        let endpoint_url = &self.config.endpoint;
-        debug!(
-            "Connecting to {} via {:?}",
-            endpoint_url, self.config.transport
-        );
-
-        // #region agent log
-        pirate_core::debug_log::with_locked_file(|file| {
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-            let id = format!("{:08x}", ts);
-            let _ = writeln!(
-                file,
-                r#"{{"id":"log_{}","timestamp":{},"location":"client.rs:448","message":"try_connect entry","data":{{"endpoint":"{}","tls_enabled":{},"transport":"{:?}","server_name":"{:?}"}},"sessionId":"debug-session","runId":"run1","hypothesisId":"A"}}"#,
-                id,
-                ts,
-                endpoint_url,
-                self.config.tls.enabled,
-                self.config.transport,
-                self.config.tls.server_name
-            );
-        });
-        // #endregion
-
-        // Build endpoint with timeouts
-        // Tonic requires URL in format: https://host:port or http://host:port
+    fn configured_grpc_endpoint(config: &LightClientConfig) -> Result<Endpoint> {
+        let endpoint_url = config.endpoint.clone();
         let mut endpoint = match Endpoint::from_shared(endpoint_url.to_string()) {
             Ok(ep) => ep,
             Err(e) => {
@@ -1276,8 +2691,8 @@ impl LightClient {
         };
 
         endpoint = endpoint
-            .connect_timeout(self.config.connect_timeout)
-            .timeout(self.config.request_timeout);
+            .connect_timeout(config.connect_timeout)
+            .timeout(config.request_timeout);
 
         // Keepalive to avoid hung streams after network transitions (mobile background/resume,
         // Tor circuit changes, etc.). We avoid keepalives while idle to reduce background chatter.
@@ -1303,20 +2718,23 @@ impl LightClient {
             let _ = writeln!(
                 file,
                 r#"{{"id":"log_{}","timestamp":{},"location":"client.rs:467","message":"TLS check","data":{{"tls_enabled":{},"endpoint":"{}"}},"sessionId":"debug-session","runId":"run1","hypothesisId":"C"}}"#,
-                id, ts, self.config.tls.enabled, endpoint_url
+                id, ts, config.tls.enabled, endpoint_url
             );
         });
         // #endregion
-        if self.config.tls.enabled {
-            let mut tls_config = ClientTlsConfig::new();
+        if config.tls.enabled {
+            // `ClientTlsConfig::new()` starts with an empty trust store. Keep
+            // public CA validation enabled when overriding Tonic's automatic
+            // HTTPS configuration to set an explicit server name.
+            let mut tls_config = ClientTlsConfig::new().with_enabled_roots();
 
             // Set server name for SNI (required for TLS)
-            if let Some(ref server_name) = self.config.tls.server_name {
+            if let Some(ref server_name) = config.tls.server_name {
                 debug!("Using explicit server name for TLS: {}", server_name);
                 tls_config = tls_config.domain_name(server_name.clone());
             } else {
                 // Extract hostname from endpoint for SNI
-                if let Some(host) = extract_host(endpoint_url) {
+                if let Some(host) = extract_host(&endpoint_url) {
                     debug!("Extracted hostname for TLS SNI: {}", host);
                     tls_config = tls_config.domain_name(host);
                 } else {
@@ -1331,7 +2749,7 @@ impl LightClient {
             // Note: SPKI pinning verification happens after connection
             // tonic doesn't support custom certificate verifiers directly
             // We verify the SPKI pin via a post-connect check (see verify_spki_pin)
-            if self.config.tls.spki_pin.is_some() {
+            if config.tls.spki_pin.is_some() {
                 debug!("SPKI pin configured, will verify after connection");
             }
 
@@ -1344,29 +2762,101 @@ impl LightClient {
             })?;
         }
 
-        if self.config.transport == TransportMode::Direct {
+        Ok(endpoint)
+    }
+
+    async fn try_connect_for_probe(config: LightClientConfig, generation: u64) -> Result<Channel> {
+        GLOBAL_TRANSPORT.ensure_generation(generation)?;
+        if config.tls.spki_pin.is_some() {
+            return Err(Error::Connection(
+                "pinned endpoints cannot participate in automatic endpoint pools".to_string(),
+            ));
+        }
+        let endpoint = Self::configured_grpc_endpoint(&config)?;
+        let transport_config = build_transport_config(&config)?;
+        let manager = GLOBAL_TRANSPORT
+            .clone()
+            .get_matching(transport_config.clone())
+            .await
+            .ok_or(Error::Cancelled)?;
+        if desired_transport_config()
+            .as_ref()
+            .is_some_and(|desired| desired != &transport_config)
+        {
+            return Err(Error::Cancelled);
+        }
+        GLOBAL_TRANSPORT.ensure_generation(generation)?;
+        Ok(manager.create_grpc_channel_lazy(endpoint))
+    }
+
+    async fn try_connect(
+        config: LightClientConfig,
+        initialize_transport: bool,
+        generation: u64,
+    ) -> Result<Channel> {
+        GLOBAL_TRANSPORT.ensure_generation(generation)?;
+        let endpoint_url = config.endpoint.clone();
+        debug!("Connecting to {} via {:?}", endpoint_url, config.transport);
+
+        // #region agent log
+        pirate_core::debug_log::with_locked_file(|file| {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let id = format!("{:08x}", ts);
+            let _ = writeln!(
+                file,
+                r#"{{"id":"log_{}","timestamp":{},"location":"client.rs:448","message":"try_connect entry","data":{{"endpoint":"{}","tls_enabled":{},"transport":"{:?}","server_name":"{:?}"}},"sessionId":"debug-session","runId":"run1","hypothesisId":"A"}}"#,
+                id, ts, endpoint_url, config.tls.enabled, config.transport, config.tls.server_name
+            );
+        });
+        // #endregion
+
+        let endpoint = Self::configured_grpc_endpoint(&config)?;
+
+        if config.transport == TransportMode::Direct {
             warn!("Using DIRECT connection - IP address exposed to server!");
         }
 
-        let transport_config = build_transport_config(&self.config)?;
-        let manager = GLOBAL_TRANSPORT.get_or_init(transport_config).await?;
-        if self.config.tls.enabled {
-            if let Some(expected_pin) = self.config.tls.spki_pin.as_deref() {
-                let host = extract_host(endpoint_url).ok_or_else(|| {
+        let transport_config = build_transport_config(&config)?;
+        let manager = if initialize_transport {
+            GLOBAL_TRANSPORT
+                .clone()
+                .get_or_init_for_generation(transport_config.clone(), generation)
+                .await?
+        } else {
+            GLOBAL_TRANSPORT
+                .clone()
+                .get_matching(transport_config.clone())
+                .await
+                .ok_or_else(|| Error::Cancelled)?
+        };
+        GLOBAL_TRANSPORT.ensure_generation(generation)?;
+        if !initialize_transport
+            && desired_transport_config()
+                .as_ref()
+                .is_some_and(|desired| desired != &transport_config)
+        {
+            return Err(Error::Cancelled);
+        }
+        if config.tls.enabled {
+            if let Some(expected_pin) = config.tls.spki_pin.as_deref() {
+                let host = extract_host(&endpoint_url).ok_or_else(|| {
                     Error::Connection(format!(
                         "Could not extract host from endpoint URL '{}'",
                         endpoint_url
                     ))
                 })?;
-                let port = extract_port(endpoint_url).unwrap_or(DEFAULT_LIGHTD_PORT);
-                let server_name = self
-                    .config
+                let port = extract_port(&endpoint_url).unwrap_or(DEFAULT_LIGHTD_PORT);
+                let server_name = config
                     .tls
                     .server_name
                     .clone()
                     .unwrap_or_else(|| host.clone());
                 let actual_pin = manager
-                    .fetch_spki_pin(&host, port, &server_name)
+                    .clone()
+                    .fetch_spki_pin(host.clone(), port, server_name.clone())
                     .await
                     .map_err(map_net_error)?;
                 if normalize_spki_pin(expected_pin) != normalize_spki_pin(&actual_pin) {
@@ -1377,6 +2867,13 @@ impl LightClient {
                 }
             }
         }
+        if !initialize_transport
+            && desired_transport_config()
+                .as_ref()
+                .is_some_and(|desired| desired != &transport_config)
+        {
+            return Err(Error::Cancelled);
+        }
         let result = manager.create_grpc_channel(endpoint).await;
 
         match result {
@@ -1385,7 +2882,7 @@ impl LightClient {
                 error!("Connection failed to {}: {}", endpoint_url, e);
                 let error_msg = e.to_string();
 
-                if matches!(self.config.transport, TransportMode::Direct) {
+                if matches!(config.transport, TransportMode::Direct) {
                     let cleaned = error_msg.to_lowercase();
                     if cleaned.contains("certificate")
                         || cleaned.contains("tls")
@@ -1430,7 +2927,8 @@ impl LightClient {
     }
 
     async fn get_client(&self) -> Result<CompactTxStreamerClient<Channel>> {
-        let guard = self.channel.lock().await;
+        self.ensure_selected_transport()?;
+        let guard = Arc::clone(&self.channel).lock_owned().await;
         let channel = guard
             .as_ref()
             .ok_or_else(|| Error::Connection("Not connected".to_string()))?
@@ -1460,10 +2958,18 @@ impl LightClient {
         .await
     }
 
+    async fn get_latest_block_from_available_source(&self) -> Result<u64> {
+        if let Some(tip) = self.canonical_pool_tip(false).await {
+            return Ok(tip);
+        }
+        self.get_latest_block_internal().await
+    }
+
     /// Get the latest block height from the server
     ///
     /// Returns the current blockchain tip height.
     pub async fn get_latest_block(&self) -> Result<u64> {
+        self.ensure_selected_transport()?;
         // #region agent log
         pirate_core::debug_log::with_locked_file(|file| {
             let ts = std::time::SystemTime::now()
@@ -1479,7 +2985,7 @@ impl LightClient {
         });
         // #endregion
 
-        let mut result = self.get_latest_block_internal().await;
+        let mut result = self.get_latest_block_from_available_source().await;
 
         if let Err(err) = &result {
             if is_transport_not_ready_error(err) {
@@ -1491,7 +2997,7 @@ impl LightClient {
                 if let Err(conn_err) = self.connect().await {
                     warn!("Reconnect before latest-block retry failed: {:?}", conn_err);
                 } else {
-                    result = self.get_latest_block_internal().await;
+                    result = self.get_latest_block_from_available_source().await;
                 }
             }
         }
@@ -1531,149 +3037,745 @@ impl LightClient {
         range: Range<u32>,
         wallet_id: Option<&str>,
     ) -> Result<Vec<CompactBlock>> {
+        let max_chunk_bytes = self
+            .config
+            .request_timeout
+            .as_secs()
+            .clamp(1, 256)
+            .saturating_mul(1024 * 1024);
+        let mut receiver =
+            self.compact_block_chunk_stream(range, max_chunk_bytes, wallet_id.map(str::to_string));
+        let mut blocks = Vec::new();
+        while let Some(chunk) = receiver.recv().await {
+            blocks.extend(chunk?.blocks);
+        }
+        Ok(blocks)
+    }
+
+    /// Start an exact-byte bounded compact-block stream.
+    ///
+    /// The returned channel has capacity one. This applies backpressure to the
+    /// gRPC stream, validates strict height/hash ordering, emits a validated
+    /// partial chunk before retry, and resumes from its next height.
+    pub fn compact_block_chunk_stream(
+        &self,
+        range: Range<u32>,
+        max_chunk_bytes: u64,
+        wallet_id: Option<String>,
+    ) -> mpsc::Receiver<Result<CompactBlockChunk>> {
+        self.compact_block_segment_stream(range, max_chunk_bytes, u64::MAX, 1, wallet_id)
+    }
+
+    /// Starts a compact-block stream with device-independent segment boundaries.
+    ///
+    /// `max_segment_blocks` controls only the local stream handoff. The server
+    /// still sees one long-lived range request, independent of scan-batch size.
+    pub fn compact_block_segment_stream(
+        &self,
+        range: Range<u32>,
+        max_segment_bytes: u64,
+        max_segment_blocks: u64,
+        channel_capacity: usize,
+        wallet_id: Option<String>,
+    ) -> mpsc::Receiver<Result<CompactBlockChunk>> {
+        self.compact_block_adaptive_segment_stream(
+            range,
+            max_segment_bytes,
+            Arc::new(AtomicU64::new(max_segment_blocks.max(1))),
+            channel_capacity,
+            wallet_id,
+        )
+    }
+
+    pub(crate) fn compact_block_adaptive_segment_stream(
+        &self,
+        range: Range<u32>,
+        max_segment_bytes: u64,
+        segment_block_target: Arc<AtomicU64>,
+        channel_capacity: usize,
+        wallet_id: Option<String>,
+    ) -> mpsc::Receiver<Result<CompactBlockChunk>> {
+        let (sender, receiver) = mpsc::channel(channel_capacity.max(1));
+        let client = self.clone();
+        let error_sender = sender.clone();
+        tokio::spawn(async move {
+            if let Err(error) = client
+                .produce_compact_block_chunks(
+                    range,
+                    max_segment_bytes,
+                    segment_block_target,
+                    wallet_id,
+                    sender,
+                )
+                .await
+            {
+                let _ = error_sender.send(Err(error)).await;
+            }
+        });
+        receiver
+    }
+
+    async fn produce_compact_block_chunks(
+        self,
+        range: Range<u32>,
+        max_chunk_bytes: u64,
+        segment_block_target: Arc<AtomicU64>,
+        wallet_id: Option<String>,
+        sender: mpsc::Sender<Result<CompactBlockChunk>>,
+    ) -> Result<()> {
         if range.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
-        let range = range.clone();
-        let wallet_id_owned = wallet_id.map(str::to_string);
+        let start = u64::from(range.start);
+        let end_exclusive = u64::from(range.end);
+        let assembler_bytes = if self.has_failover_endpoints() {
+            max_chunk_bytes.min(HISTORICAL_STRIPE_HANDOFF_BYTES)
+        } else {
+            max_chunk_bytes
+        };
+        let mut assembler = OrderedBlockAssembler::with_limits(
+            start,
+            end_exclusive,
+            assembler_bytes,
+            segment_block_target.load(Ordering::Acquire),
+        )?;
 
-        self.with_retry(move || {
-            let range = range.clone();
-            let wallet_id_owned = wallet_id_owned.clone();
-            async move {
-            let mut client = self.get_client().await?;
-            let start_instant = Instant::now();
-            let range_blocks = range.end.saturating_sub(range.start).max(1);
-            let (first_msg_timeout, next_msg_timeout, request_timeout) =
-                compact_block_range_timeouts(
-                    self.config.transport,
-                    range_blocks as u64,
-                    self.config.request_timeout,
+        let should_probe_pool = self.has_failover_endpoints()
+            && should_probe_historical_pool(self.config.transport, start, end_exclusive);
+        if should_probe_pool && !self.endpoint_pool_is_probed().await {
+            self.start_endpoint_pool_probe().await;
+        }
+
+        while should_probe_pool
+            && !self.endpoint_pool_is_probed().await
+            && assembler.next_height() < end_exclusive
+        {
+            let prefix_end = assembler
+                .next_height()
+                .saturating_add(HISTORICAL_STRIPE_BLOCKS)
+                .min(end_exclusive);
+            self.stream_remaining_with_failover(
+                prefix_end,
+                wallet_id.clone(),
+                &segment_block_target,
+                &sender,
+                &mut assembler,
+            )
+            .await?;
+        }
+
+        let stripe_plan = self
+            .historical_stripe_plan(assembler.next_height(), end_exclusive)
+            .await;
+        if let Some(plan) = stripe_plan {
+            write_endpoint_pool_debug_event(
+                "log_historical_striping_started",
+                "historical endpoint striping started",
+                &format!(
+                    r#"{{"sources":{},"start":{},"end_exclusive":{}}}"#,
+                    plan.candidate_indices.len(),
+                    assembler.next_height(),
+                    plan.end_exclusive
+                ),
+            );
+            info!(
+                sources = plan.candidate_indices.len(),
+                start,
+                end_exclusive = plan.end_exclusive,
+                "Starting canonical historical compact-block striping"
+            );
+            if let Err(error) = self
+                .stream_historical_stripes(
+                    &plan,
+                    wallet_id.clone(),
+                    assembler_bytes,
+                    &segment_block_target,
+                    &sender,
+                    &mut assembler,
+                )
+                .await
+            {
+                if matches!(error, Error::Cancelled) || Self::is_non_retryable_error(&error) {
+                    return Err(error);
+                }
+                warn!(
+                    resume_height = assembler.next_height(),
+                    error = %error,
+                    "Historical endpoint striping degraded; resuming through one validated endpoint"
                 );
+            }
+        }
 
-            let mut request = tonic::Request::new(BlockRange {
-                start: Some(BlockId {
-                    height: range.start as u64,
-                    hash: Vec::new(),
-                }),
-                end: Some(BlockId {
-                    height: (range.end - 1) as u64, // end is inclusive in proto
-                    hash: Vec::new(),
-                }),
-            });
-            let open_timeout = first_msg_timeout.saturating_add(Duration::from_secs(10));
-            request.set_timeout(request_timeout);
+        self.stream_remaining_with_failover(
+            end_exclusive,
+            wallet_id,
+            &segment_block_target,
+            &sender,
+            &mut assembler,
+        )
+        .await?;
 
-            debug!("Requesting blocks {}..{}", range.start, range.end);
-            pirate_core::debug_log::with_locked_file(|file| {
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis();
-                let id = format!("{:08x}", ts);
-                let _ = writeln!(
-                    file,
-                    r#"{{"id":"log_{}","timestamp":{},"location":"client.rs:block_range_request","message":"block range request","data":{{"wallet_id":"{}","start":{},"end":{},"range_blocks":{},"first_timeout_secs":{},"next_timeout_secs":{},"open_timeout_secs":{},"request_timeout_secs":{},"endpoint":"{}","transport":"{:?}"}},"sessionId":"debug-session","runId":"run1","hypothesisId":"B"}}"#,
-                    id,
-                    ts,
-                    wallet_id_owned.as_deref().unwrap_or("unknown"),
-                    range.start,
-                    range.end.saturating_sub(1),
-                    range_blocks,
-                    first_msg_timeout.as_secs(),
-                    next_msg_timeout.as_secs(),
-                    open_timeout.as_secs(),
-                    request_timeout.as_secs(),
-                    self.config.endpoint,
-                    self.config.transport
+        if let Some(chunk) = assembler.finish()? {
+            send_ordered_chunk(&sender, chunk, self.endpoint().to_string()).await?;
+        }
+        Ok(())
+    }
+
+    async fn stream_remaining_with_failover(
+        &self,
+        end_exclusive: u64,
+        wallet_id: Option<String>,
+        segment_block_target: &AtomicU64,
+        sender: &mpsc::Sender<Result<CompactBlockChunk>>,
+        assembler: &mut OrderedBlockAssembler,
+    ) -> Result<()> {
+        self.ensure_selected_transport()?;
+        let max_rounds = self.config.retry.max_attempts.max(1);
+        let mut round = 0u32;
+        let mut backoff = self.config.retry.initial_backoff;
+        let mut last_error = None;
+
+        while assembler.next_height() < end_exclusive && round < max_rounds {
+            self.ensure_selected_transport()?;
+            if sender.is_closed() {
+                return Err(Error::Cancelled);
+            }
+            let candidates = self.candidate_order(end_exclusive.saturating_sub(1)).await;
+            if candidates.is_empty() {
+                last_error = Some(Error::Connection(format!(
+                    "no healthy lightwalletd endpoint reaches height {}",
+                    end_exclusive.saturating_sub(1)
+                )));
+            }
+
+            for index in candidates {
+                let Some(candidate) = self.connected_candidate_client(index).await else {
+                    last_error = Some(Error::Connection(format!(
+                        "lightwalletd endpoint {} has no validated channel",
+                        index
+                    )));
+                    self.record_candidate_failure(index).await;
+                    continue;
+                };
+                let endpoint = candidate.endpoint().to_string();
+
+                let attempt_start = assembler.next_height();
+                match candidate
+                    .stream_compact_blocks_once(
+                        attempt_start,
+                        end_exclusive,
+                        wallet_id.clone(),
+                        assembler,
+                        segment_block_target,
+                        sender,
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        self.record_candidate_success(index).await;
+                        if assembler.next_height() >= end_exclusive {
+                            return Ok(());
+                        }
+                    }
+                    Err(error)
+                        if matches!(error, Error::Cancelled)
+                            || Self::is_non_retryable_error(&error) =>
+                    {
+                        return Err(error)
+                    }
+                    Err(error) => {
+                        if let Some(chunk) = assembler.take_partial() {
+                            send_ordered_chunk(sender, chunk, endpoint).await?;
+                        }
+                        self.record_candidate_failure(index).await;
+                        last_error = Some(error);
+                    }
+                }
+            }
+
+            // A completed probe is only a snapshot, not a permanent guarantee
+            // that its channels are usable. Rebuild the pool after all candidates
+            // fail, without dropping the assembler's validated resume position.
+            round = round.saturating_add(1);
+            if self.has_failover_endpoints() && round < max_rounds {
+                self.start_endpoint_pool_probe_inner(true).await;
+                tokio::select! {
+                    _ = self.wait_for_endpoint_pool_probe() => {},
+                    _ = sender.closed() => return Err(Error::Cancelled),
+                }
+            }
+
+            if assembler.next_height() < end_exclusive && round < max_rounds {
+                tokio::select! {
+                    _ = tokio::time::sleep(jitter_duration(backoff)) => {},
+                    _ = sender.closed() => return Err(Error::Cancelled),
+                }
+                backoff = std::cmp::min(
+                    Duration::from_millis(
+                        (backoff.as_millis() as f64 * self.config.retry.backoff_multiplier) as u64,
+                    ),
+                    self.config.retry.max_backoff,
                 );
-            });
+            }
+        }
 
-            let stream_response = tokio::time::timeout(open_timeout, client.get_block_range(request))
+        if assembler.next_height() >= end_exclusive {
+            return Ok(());
+        }
+
+        Err(last_error.unwrap_or_else(|| {
+            Error::Network(format!(
+                "compact block stream ended at {}, expected {}",
+                assembler.next_height(),
+                end_exclusive
+            ))
+        }))
+    }
+
+    async fn stream_historical_stripes(
+        &self,
+        plan: &HistoricalStripePlan,
+        wallet_id: Option<String>,
+        max_buffer_bytes: u64,
+        segment_block_target: &AtomicU64,
+        sender: &mpsc::Sender<Result<CompactBlockChunk>>,
+        assembler: &mut OrderedBlockAssembler,
+    ) -> Result<()> {
+        let source_count = plan.candidate_indices.len();
+        let source_buffer_bytes = historical_source_buffer_bytes(max_buffer_bytes, source_count);
+        let (event_sender, mut event_receiver) = mpsc::channel(source_count.saturating_mul(2));
+        let mut command_senders = Vec::with_capacity(source_count);
+        let mut worker_handles = StripeWorkerGuard::default();
+
+        for (worker_index, candidate_index) in plan.candidate_indices.iter().copied().enumerate() {
+            let candidate = self
+                .connected_candidate_client(candidate_index)
+                .await
+                .ok_or_else(|| {
+                    Error::Connection(format!(
+                        "validated lightwalletd endpoint {} has no connected channel",
+                        candidate_index
+                    ))
+                })?;
+            let (command_sender, command_receiver) = mpsc::channel(1);
+            let worker_events = event_sender.clone();
+            let worker_wallet = wallet_id.clone();
+            let permits = Arc::new(Semaphore::new(
+                source_buffer_bytes.min(u64::from(u32::MAX)) as usize
+            ));
+            let handle = tokio::spawn(Self::run_historical_stripe_worker(
+                worker_index,
+                candidate,
+                command_receiver,
+                worker_events,
+                permits,
+                source_buffer_bytes,
+                worker_wallet,
+            ));
+            command_senders.push(command_sender);
+            worker_handles.push(handle);
+        }
+        drop(event_sender);
+
+        let mut idle_workers = (0..source_count).collect::<VecDeque<_>>();
+        let mut disabled_workers = vec![false; source_count];
+        let mut worker_failures = vec![0u32; source_count];
+        let mut pending_ranges = VecDeque::<StripeRange>::new();
+        let mut next_unassigned = assembler.next_height();
+        let mut active_ranges = 0usize;
+        let mut buffered = BTreeMap::<u64, BufferedStripeChunk>::new();
+
+        loop {
+            while let Some(worker_index) = idle_workers.pop_front() {
+                if disabled_workers[worker_index] {
+                    continue;
+                }
+                let range = if let Some(range) = pending_ranges.pop_front() {
+                    Some(range)
+                } else if next_unassigned < plan.end_exclusive {
+                    let range = StripeRange {
+                        start: next_unassigned,
+                        end_exclusive: next_unassigned
+                            .saturating_add(HISTORICAL_STRIPE_BLOCKS)
+                            .min(plan.end_exclusive),
+                        attempt: 1,
+                    };
+                    next_unassigned = range.end_exclusive;
+                    Some(range)
+                } else {
+                    None
+                };
+                let Some(range) = range else {
+                    idle_workers.push_front(worker_index);
+                    break;
+                };
+                if command_senders[worker_index].send(range).await.is_err() {
+                    disabled_workers[worker_index] = true;
+                    pending_ranges.push_front(range);
+                    continue;
+                }
+                active_ranges = active_ranges.saturating_add(1);
+            }
+
+            Self::flush_canonical_stripe_chunks(
+                &mut buffered,
+                assembler,
+                segment_block_target,
+                sender,
+            )
+            .await?;
+            if assembler.next_height() >= plan.end_exclusive {
+                return Ok(());
+            }
+            if active_ranges == 0 {
+                return Err(Error::Network(format!(
+                    "all canonical historical sources stopped before height {}",
+                    assembler.next_height()
+                )));
+            }
+
+            let Some(event) = event_receiver.recv().await else {
+                return Err(Error::Network(format!(
+                    "historical source workers ended before height {}",
+                    assembler.next_height()
+                )));
+            };
+            match event {
+                StripeEvent::Chunk {
+                    worker_index,
+                    range,
+                    chunk,
+                    _permit,
+                } => {
+                    let chunk_start = chunk.start_height().ok_or_else(|| {
+                        Error::Sync("historical source returned an empty chunk".to_string())
+                    })?;
+                    let chunk_end = chunk.end_height().ok_or_else(|| {
+                        Error::Sync("historical source returned an empty chunk".to_string())
+                    })?;
+                    if chunk_start < range.start
+                        || chunk_end >= range.end_exclusive
+                        || chunk_start < assembler.next_height()
+                        || buffered.contains_key(&chunk_start)
+                    {
+                        return Err(Error::Sync(format!(
+                            "historical source {} returned overlapping range {}-{} for {}..{}",
+                            worker_index, chunk_start, chunk_end, range.start, range.end_exclusive
+                        )));
+                    }
+                    buffered.insert(chunk_start, BufferedStripeChunk { chunk, _permit });
+                }
+                StripeEvent::Complete { worker_index } => {
+                    active_ranges = active_ranges.saturating_sub(1);
+                    worker_failures[worker_index] = 0;
+                    self.record_candidate_success(plan.candidate_indices[worker_index])
+                        .await;
+                    idle_workers.push_back(worker_index);
+                }
+                StripeEvent::Failed {
+                    worker_index,
+                    range,
+                    resume_height,
+                    error,
+                } => {
+                    active_ranges = active_ranges.saturating_sub(1);
+                    self.record_candidate_failure(plan.candidate_indices[worker_index])
+                        .await;
+                    worker_failures[worker_index] = worker_failures[worker_index].saturating_add(1);
+                    if resume_height < range.end_exclusive {
+                        if should_leave_historical_striping(
+                            range,
+                            resume_height,
+                            worker_failures[worker_index],
+                            self.config.retry.max_attempts,
+                        ) {
+                            // A future range may already occupy every other
+                            // worker's bounded handoff buffer. Leaving striped
+                            // mode here releases those buffers and lets the
+                            // ordinary failover path resume at the last
+                            // contiguous validated height without deadlocking.
+                            Self::flush_canonical_stripe_chunks(
+                                &mut buffered,
+                                assembler,
+                                segment_block_target,
+                                sender,
+                            )
+                            .await?;
+                            return Err(error);
+                        }
+                        pending_ranges.push_front(StripeRange {
+                            start: resume_height,
+                            end_exclusive: range.end_exclusive,
+                            attempt: range.attempt.saturating_add(1),
+                        });
+                    }
+                    if worker_failures[worker_index] >= HISTORICAL_STRIPE_SOURCE_FAILURES {
+                        disabled_workers[worker_index] = true;
+                    } else {
+                        idle_workers.push_back(worker_index);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run_historical_stripe_worker(
+        worker_index: usize,
+        candidate: LightClient,
+        mut commands: mpsc::Receiver<StripeRange>,
+        events: mpsc::Sender<StripeEvent>,
+        permits: Arc<Semaphore>,
+        chunk_bytes: u64,
+        wallet_id: Option<String>,
+    ) {
+        let permit_capacity = chunk_bytes.min(u64::from(u32::MAX)).max(1);
+        while let Some(range) = commands.recv().await {
+            let start_u32 = match u32::try_from(range.start) {
+                Ok(height) => height,
+                Err(_) => {
+                    let _ = events
+                        .send(StripeEvent::Failed {
+                            worker_index,
+                            range,
+                            resume_height: range.start,
+                            error: Error::Sync(format!(
+                                "historical stripe height {} exceeds u32",
+                                range.start
+                            )),
+                        })
+                        .await;
+                    continue;
+                }
+            };
+            let end_u32 = match u32::try_from(range.end_exclusive) {
+                Ok(height) => height,
+                Err(_) => {
+                    let _ = events
+                        .send(StripeEvent::Failed {
+                            worker_index,
+                            range,
+                            resume_height: range.start,
+                            error: Error::Sync(format!(
+                                "historical stripe end {} exceeds u32",
+                                range.end_exclusive
+                            )),
+                        })
+                        .await;
+                    continue;
+                }
+            };
+            let mut receiver = candidate.compact_block_segment_stream(
+                start_u32..end_u32,
+                chunk_bytes,
+                u64::MAX,
+                1,
+                wallet_id.clone(),
+            );
+            let mut next_height = range.start;
+            let mut failure = None;
+            while let Some(result) = receiver.recv().await {
+                match result {
+                    Ok(chunk) => {
+                        let Some(chunk_start) = chunk.start_height() else {
+                            failure = Some(Error::Sync(
+                                "historical source returned an empty chunk".to_string(),
+                            ));
+                            break;
+                        };
+                        let Some(chunk_end) = chunk.end_height() else {
+                            failure = Some(Error::Sync(
+                                "historical source returned an empty chunk".to_string(),
+                            ));
+                            break;
+                        };
+                        if chunk_start != next_height || chunk_end >= range.end_exclusive {
+                            failure = Some(Error::Sync(format!(
+                                "historical stripe expected {}, received {}-{}",
+                                next_height, chunk_start, chunk_end
+                            )));
+                            break;
+                        }
+                        let charge = chunk.encoded_bytes.max(1).min(permit_capacity) as u32;
+                        let permit = match Arc::clone(&permits).acquire_many_owned(charge).await {
+                            Ok(permit) => permit,
+                            Err(_) => return,
+                        };
+                        next_height = chunk_end.saturating_add(1);
+                        if events
+                            .send(StripeEvent::Chunk {
+                                worker_index,
+                                range,
+                                chunk,
+                                _permit: permit,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+
+            let event = if let Some(error) = failure {
+                StripeEvent::Failed {
+                    worker_index,
+                    range,
+                    resume_height: next_height,
+                    error,
+                }
+            } else if next_height == range.end_exclusive {
+                StripeEvent::Complete { worker_index }
+            } else {
+                StripeEvent::Failed {
+                    worker_index,
+                    range,
+                    resume_height: next_height,
+                    error: Error::Network(format!(
+                        "historical source ended at {}, expected {}",
+                        next_height, range.end_exclusive
+                    )),
+                }
+            };
+            if events.send(event).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn flush_canonical_stripe_chunks(
+        buffered: &mut BTreeMap<u64, BufferedStripeChunk>,
+        assembler: &mut OrderedBlockAssembler,
+        segment_block_target: &AtomicU64,
+        sender: &mpsc::Sender<Result<CompactBlockChunk>>,
+    ) -> Result<()> {
+        while let Some(buffered_chunk) = buffered.remove(&assembler.next_height()) {
+            let endpoint = buffered_chunk.chunk.endpoint;
+            for (block, encoded_bytes) in buffered_chunk
+                .chunk
+                .blocks
+                .into_iter()
+                .zip(buffered_chunk.chunk.encoded_block_bytes)
+            {
+                assembler.set_next_chunk_max_blocks(segment_block_target.load(Ordering::Acquire));
+                if let Some(chunk) = assembler.push(block, encoded_bytes)? {
+                    send_ordered_chunk(sender, chunk, endpoint.clone()).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn stream_compact_blocks_once(
+        &self,
+        start: u64,
+        end_exclusive: u64,
+        wallet_id: Option<String>,
+        assembler: &mut OrderedBlockAssembler,
+        segment_block_target: &AtomicU64,
+        sender: &mpsc::Sender<Result<CompactBlockChunk>>,
+    ) -> Result<()> {
+        if start >= end_exclusive {
+            return Ok(());
+        }
+        let start_u32 = u32::try_from(start)
+            .map_err(|_| Error::Sync(format!("compact block height {} exceeds u32", start)))?;
+        let end_u32 = u32::try_from(end_exclusive).map_err(|_| {
+            Error::Sync(format!(
+                "compact block end height {} exceeds u32",
+                end_exclusive
+            ))
+        })?;
+        let mut client = self.get_client().await?;
+        let range_blocks = end_exclusive.saturating_sub(start).max(1);
+        let (first_msg_timeout, next_msg_timeout, request_timeout) = compact_block_range_timeouts(
+            self.config.transport,
+            range_blocks,
+            self.config.request_timeout,
+        );
+        let open_timeout = first_msg_timeout.saturating_add(Duration::from_secs(10));
+        let mut request = tonic::Request::new(BlockRange {
+            start: Some(BlockId {
+                height: u64::from(start_u32),
+                hash: Vec::new(),
+            }),
+            end: Some(BlockId {
+                height: u64::from(end_u32 - 1),
+                hash: Vec::new(),
+            }),
+        });
+        request.set_timeout(request_timeout);
+
+        let open_started = Instant::now();
+        let response = tokio::time::timeout(open_timeout, client.get_block_range(request))
+            .await
+            .map_err(|_| {
+                Error::Network(format!(
+                    "timed out opening compact block stream {}..{} via {}",
+                    start,
+                    end_exclusive,
+                    self.endpoint()
+                ))
+            })??;
+        let mut stream = response.into_inner();
+        let mut received = 0u64;
+        let mut delivery_elapsed = open_started.elapsed();
+        let mut delivery_bytes = 0u64;
+        loop {
+            let idle_timeout = if received == 0 {
+                first_msg_timeout
+            } else {
+                next_msg_timeout
+            };
+            let receive_started = Instant::now();
+            let message = tokio::time::timeout(idle_timeout, stream.message())
                 .await
                 .map_err(|_| {
                     Error::Network(format!(
-                        "Timed out opening compact block stream ({}..{}; timeout {:?})",
-                        range.start,
-                        range.end,
-                        open_timeout
+                        "compact block stream stalled at height {} via {} after {:?}",
+                        assembler.next_height(),
+                        self.endpoint(),
+                        idle_timeout
                     ))
                 })??;
-            let mut stream = stream_response.into_inner();
-            let mut blocks = Vec::with_capacity((range.end - range.start) as usize);
-            let mut first_block_ms: Option<u128> = None;
-            let mut estimated_bytes = 0u64;
-
-            loop {
-                let idle_timeout = if blocks.is_empty() {
-                    first_msg_timeout
-                } else {
-                    next_msg_timeout
-                };
-
-                let msg = tokio::time::timeout(idle_timeout, stream.message())
-                    .await
-                    .map_err(|_| {
-                        Error::Network(format!(
-                            "Timed out waiting for compact block stream ({}..{}, received {} blocks; idle {:?})",
-                            range.start,
-                            range.end,
-                            blocks.len(),
-                            idle_timeout
-                        ))
-                    })??;
-
-                let Some(block) = msg else {
-                    break;
-                };
-
-                if first_block_ms.is_none() {
-                    first_block_ms = Some(start_instant.elapsed().as_millis());
-                }
-                let compact = CompactBlock::from(block);
-                estimated_bytes = estimated_bytes
-                    .saturating_add(estimate_compact_block_bytes(&compact));
-                blocks.push(compact);
-            }
-
-            let total_ms = start_instant.elapsed().as_millis();
-            let ttfb_ms = first_block_ms.unwrap_or(total_ms);
-            let kbps = if total_ms > 0 {
-                (estimated_bytes as f64 / 1024.0) / (total_ms as f64 / 1000.0)
-            } else {
-                0.0
+            delivery_elapsed += receive_started.elapsed();
+            let Some(proto_block) = message else {
+                break;
             };
-
-            pirate_core::debug_log::with_locked_file(|file| {
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis();
-                let id = format!("{:08x}", ts);
-                let _ = writeln!(
-                    file,
-                    r#"{{"id":"log_{}","timestamp":{},"location":"client.rs:block_range_stats","message":"block range stats","data":{{"wallet_id":"{}","start":{},"end":{},"blocks":{},"ttfb_ms":{},"total_ms":{},"est_bytes":{},"est_kbps":{:.2},"endpoint":"{}","transport":"{:?}"}},"sessionId":"debug-session","runId":"run1","hypothesisId":"B"}}"#,
-                    id,
-                    ts,
-                    wallet_id_owned.as_deref().unwrap_or("unknown"),
-                    range.start,
-                    range.end.saturating_sub(1),
-                    blocks.len(),
-                    ttfb_ms,
-                    total_ms,
-                    estimated_bytes,
-                    kbps,
-                    self.config.endpoint,
-                    self.config.transport
-                );
-            });
-
-            debug!("Received {} blocks", blocks.len());
-            Ok(blocks)
+            let encoded_bytes = proto_block.encoded_len() as u64;
+            delivery_bytes = delivery_bytes.saturating_add(encoded_bytes);
+            assembler.set_next_chunk_max_blocks(segment_block_target.load(Ordering::Acquire));
+            if let Some(chunk) = assembler.push(CompactBlock::from(proto_block), encoded_bytes)? {
+                send_ordered_chunk(sender, chunk, self.endpoint().to_string()).await?;
             }
-        })
-        .await
+            received = received.saturating_add(1);
+            if received.is_multiple_of(32) {
+                self.record_block_delivery(delivery_bytes, delivery_elapsed)
+                    .await;
+                delivery_bytes = 0;
+                delivery_elapsed = Duration::ZERO;
+            }
+        }
+        self.record_block_delivery(delivery_bytes, delivery_elapsed)
+            .await;
+
+        if assembler.next_height() >= end_exclusive {
+            Ok(())
+        } else {
+            Err(Error::Network(format!(
+                "compact block stream via {} ended early at height {} for requested range {}..{} (wallet={})",
+                self.endpoint(),
+                assembler.next_height(),
+                start,
+                end_exclusive,
+                wallet_id.as_deref().unwrap_or("unknown")
+            )))
+        }
     }
 
     /// Stream compact blocks in batches
@@ -1734,7 +3836,9 @@ impl LightClient {
             let response = client.send_transaction(request).await?;
             let send_response = response.into_inner();
 
-            if send_response.error_code != 0 {
+            if send_response.error_code != 0
+                && !broadcast_reports_known_transaction(&send_response.error_message)
+            {
                 let error_message = send_response.error_message.to_ascii_lowercase();
                 let broadcast_msg = format!(
                     "Broadcast failed: {} (code {})",
@@ -1758,6 +3862,84 @@ impl LightClient {
             Ok(txid)
         })
         .await
+    }
+
+    /// Broadcast through the active endpoint and, when Auto mode has a pool,
+    /// relay the identical signed transaction to a validated alternate in the
+    /// background.
+    ///
+    /// Reusing the same transaction bytes is idempotent at consensus level and
+    /// avoids creating a competing transaction. The primary acknowledgement is
+    /// returned immediately so alternate validation does not add Tor or I2P
+    /// probe latency to the send flow.
+    pub async fn broadcast_redundant(&self, raw_tx: Vec<u8>) -> Result<String> {
+        let txid = self.broadcast(raw_tx.clone()).await?;
+        if !self.has_failover_endpoints() {
+            return Ok(txid);
+        }
+
+        let source_index = self.endpoint_pool.read().await.active_index;
+        let client = self.clone();
+        let txid_for_log = txid.clone();
+        tokio::spawn(async move {
+            client
+                .rebroadcast_to_validated_alternate(raw_tx, source_index, &txid_for_log)
+                .await;
+        });
+
+        Ok(txid)
+    }
+
+    async fn rebroadcast_to_validated_alternate(
+        &self,
+        raw_tx: Vec<u8>,
+        source_index: usize,
+        txid: &str,
+    ) {
+        if !self.endpoint_pool_is_probed().await {
+            let health = self.clone().probe_endpoints_owned(None).await;
+            Self::report_endpoint_pool_health(&health);
+        }
+
+        let candidates = {
+            let state = self.endpoint_pool.read().await;
+            state
+                .healthy_indices
+                .iter()
+                .copied()
+                .filter(|index| *index != source_index)
+                .take(REDUNDANT_BROADCAST_MAX_ALTERNATES)
+                .collect::<Vec<_>>()
+        };
+        for index in candidates {
+            let Some(candidate) = self.connected_candidate_client(index).await else {
+                continue;
+            };
+            let endpoint = candidate.endpoint().to_string();
+            match candidate.broadcast(raw_tx.clone()).await {
+                Ok(_) => {
+                    info!(
+                        txid,
+                        endpoint = %endpoint,
+                        "Relayed transaction through a validated alternate endpoint"
+                    );
+                    return;
+                }
+                Err(error) => {
+                    warn!(
+                        txid,
+                        endpoint = %endpoint,
+                        %error,
+                        "Validated alternate did not accept transaction relay"
+                    );
+                }
+            }
+        }
+
+        warn!(
+            txid,
+            "No validated alternate endpoint accepted the background transaction relay"
+        );
     }
 
     /// Get full transaction by hash (for memo decryption)
@@ -1850,7 +4032,8 @@ impl LightClient {
         self.with_retry(|| async {
             let mut client = self.get_client().await?;
 
-            let request = tonic::Request::new(Empty {});
+            let mut request = tonic::Request::new(Empty {});
+            request.set_timeout(self.config.request_timeout);
             let response = client.get_lightd_info(request).await?;
 
             Ok(LightdInfo::from(response.into_inner()))
@@ -1869,12 +4052,12 @@ impl LightClient {
             let tree_state = response.into_inner();
 
             debug!(
-                "Tree state at height {}: network={}, hash={}, saplingTree={}, orchardTree={}",
+                "Tree state at height {}: network={}, hash={}, saplingTree={}, ironwoodTree={}",
                 tree_state.height,
                 tree_state.network,
                 tree_state.hash,
                 tree_state.sapling_tree,
-                tree_state.orchard_tree
+                tree_state.ironwood_tree
             );
 
             Ok(TreeState {
@@ -1884,23 +4067,22 @@ impl LightClient {
                 time: tree_state.time,
                 sapling_tree: tree_state.sapling_tree,
                 sapling_frontier: tree_state.sapling_frontier,
-                orchard_tree: tree_state.orchard_tree,
+                ironwood_tree: tree_state.ironwood_tree,
             })
         })
         .await
     }
 
-    /// Get tree state (Sapling and Orchard anchors) at a specific block height
+    /// Get tree state (Sapling and Ironwood anchors) at a specific block height
     ///
     /// If `height` is 0, returns the latest tree state.
-    /// Returns TreeState with saplingTree and orchardTree (hex-encoded strings).
-    /// Uses legacy z_gettreestatelegacy RPC for backward compatibility.
+    /// Returns TreeState with saplingTree and ironwoodTree (hex-encoded strings).
     ///
     /// # Arguments
     /// * `height` - Block height (0 for latest)
     ///
     /// # Returns
-    /// TreeState containing network, height, hash, time, saplingTree, saplingFrontier, and orchardTree
+    /// TreeState containing network, height, hash, time, saplingTree, saplingFrontier, and ironwoodTree
     pub async fn get_tree_state(&self, height: u64) -> Result<TreeState> {
         self.get_tree_state_by_block_id(BlockId {
             height,
@@ -1909,7 +4091,7 @@ impl LightClient {
         .await
     }
 
-    /// Get legacy tree state by block hash.
+    /// Get tree state by block hash.
     pub async fn get_tree_state_by_hash(&self, hash: Vec<u8>) -> Result<TreeState> {
         self.get_tree_state_by_block_id(BlockId { height: 0, hash })
             .await
@@ -1919,13 +4101,13 @@ impl LightClient {
     ///
     /// Uses updated z_gettreestate RPC with bridge trees format.
     /// The block can be specified by either height or hash.
-    /// Returns TreeState with saplingTree and orchardTree in bridge tree format.
+    /// Returns TreeState with saplingTree and ironwoodTree in bridge tree format.
     ///
     /// # Arguments
     /// * `height` - Block height (0 for latest)
     ///
     /// # Returns
-    /// TreeState containing network, height, hash, time, saplingTree, saplingFrontier, and orchardTree
+    /// TreeState containing network, height, hash, time, saplingTree, saplingFrontier, and ironwoodTree
     /// in bridge tree format for improved long-range sync performance
     async fn get_bridge_tree_state_by_block_id(&self, block_id: BlockId) -> Result<TreeState> {
         self.with_retry(|| async {
@@ -1938,12 +4120,12 @@ impl LightClient {
             let tree_state = response.into_inner();
 
             debug!(
-                "Bridge tree state at height {}: network={}, hash={}, saplingTree={}, orchardTree={}",
+                "Bridge tree state at height {}: network={}, hash={}, saplingTree={}, ironwoodTree={}",
                 tree_state.height,
                 tree_state.network,
                 tree_state.hash,
                 tree_state.sapling_tree,
-                tree_state.orchard_tree
+                tree_state.ironwood_tree
             );
 
             Ok(TreeState {
@@ -1953,7 +4135,7 @@ impl LightClient {
                 time: tree_state.time,
                 sapling_tree: tree_state.sapling_tree,
                 sapling_frontier: tree_state.sapling_frontier,
-                orchard_tree: tree_state.orchard_tree,
+                ironwood_tree: tree_state.ironwood_tree,
             })
         }).await
     }
@@ -2006,6 +4188,145 @@ impl LightClient {
         .await
     }
 
+    fn subtree_root_capability_key(endpoint: &str, protocol: ShieldedProtocol) -> (String, i32) {
+        (normalize_endpoint_identity(endpoint), protocol as i32)
+    }
+
+    fn subtree_root_capability(
+        &self,
+        endpoint: &str,
+        protocol: ShieldedProtocol,
+    ) -> Option<SubtreeRootCapability> {
+        let key = Self::subtree_root_capability_key(endpoint, protocol);
+        self.subtree_root_capabilities
+            .read()
+            .ok()
+            .and_then(|capabilities| capabilities.get(&key).copied())
+    }
+
+    fn subtree_root_endpoint_priority(
+        &self,
+        endpoint: &str,
+        protocol: ShieldedProtocol,
+        now: Instant,
+    ) -> Option<u8> {
+        match self.subtree_root_capability(endpoint, protocol) {
+            Some(SubtreeRootCapability::Available) => Some(0),
+            Some(SubtreeRootCapability::RetryAfter(retry_after)) if now < retry_after => None,
+            Some(SubtreeRootCapability::RetryAfter(_)) | None => Some(1),
+        }
+    }
+
+    /// Return whether any configured endpoint's cached capability permits an optional probe.
+    pub(crate) fn subtree_root_probe_allowed(&self, protocol: ShieldedProtocol) -> bool {
+        let now = Instant::now();
+        (0..self.endpoint_count())
+            .filter_map(|index| self.endpoint_candidate(index))
+            .any(|candidate| {
+                self.subtree_root_endpoint_priority(&candidate.endpoint, protocol, now)
+                    .is_some()
+            })
+    }
+
+    fn record_subtree_root_result(
+        &self,
+        protocol: ShieldedProtocol,
+        result: &Result<Vec<SubtreeRoot>>,
+    ) {
+        let capability = match result {
+            Ok(_) => SubtreeRootCapability::Available,
+            Err(Error::Status(status)) if status.code() == tonic::Code::Unimplemented => {
+                SubtreeRootCapability::RetryAfter(Instant::now() + SUBTREE_ROOT_UNSUPPORTED_RETRY)
+            }
+            Err(_) => {
+                SubtreeRootCapability::RetryAfter(Instant::now() + SUBTREE_ROOT_TRANSIENT_RETRY)
+            }
+        };
+        if let Ok(mut capabilities) = self.subtree_root_capabilities.write() {
+            capabilities.insert(
+                Self::subtree_root_capability_key(&self.config.endpoint, protocol),
+                capability,
+            );
+        }
+    }
+
+    pub(crate) fn record_subtree_root_timeout(&self, protocol: ShieldedProtocol) {
+        // The outer prefill timeout cannot identify which member of an automatic
+        // pool was in flight. Candidate clients record their own deterministic
+        // and transient results, so avoid poisoning the configured primary here.
+        if self.has_failover_endpoints() {
+            return;
+        }
+        if let Ok(mut capabilities) = self.subtree_root_capabilities.write() {
+            capabilities.insert(
+                Self::subtree_root_capability_key(&self.config.endpoint, protocol),
+                SubtreeRootCapability::RetryAfter(Instant::now() + SUBTREE_ROOT_TIMEOUT_RETRY),
+            );
+        }
+    }
+
+    async fn subtree_root_candidate_order(&self, protocol: ShieldedProtocol) -> Vec<usize> {
+        let state = self.endpoint_pool.read().await;
+        let mut candidates = if state.probed {
+            state.healthy_indices.clone()
+        } else {
+            vec![0]
+        };
+        let now = Instant::now();
+        candidates.retain(|index| {
+            self.endpoint_candidate(*index).is_some_and(|candidate| {
+                self.subtree_root_endpoint_priority(&candidate.endpoint, protocol, now)
+                    .is_some()
+            })
+        });
+        candidates.sort_by_key(|index| {
+            self.endpoint_candidate(*index)
+                .and_then(|candidate| {
+                    self.subtree_root_endpoint_priority(&candidate.endpoint, protocol, now)
+                })
+                .unwrap_or(u8::MAX)
+        });
+        candidates
+    }
+
+    async fn get_subtree_roots_single_endpoint(
+        &self,
+        start_index: u32,
+        shielded_protocol: ShieldedProtocol,
+        max_entries: u32,
+    ) -> Result<Vec<SubtreeRoot>> {
+        let result = self
+            .with_retry(|| async {
+                let mut client = self.get_client().await?;
+                let mut request = tonic::Request::new(GetSubtreeRootsArg {
+                    start_index,
+                    shielded_protocol: shielded_protocol as i32,
+                    max_entries,
+                });
+                request.set_timeout(self.config.request_timeout);
+
+                let mut stream = client.get_subtree_roots(request).await?.into_inner();
+                let mut roots = Vec::new();
+                let mut previous_height = None;
+                while let Some(root) = stream.message().await? {
+                    let expected_index = u64::from(start_index) + roots.len() as u64;
+                    validate_received_subtree_root(
+                        &root,
+                        expected_index,
+                        previous_height,
+                        max_entries,
+                        roots.len(),
+                    )?;
+                    previous_height = Some(root.completing_block_height);
+                    roots.push(root);
+                }
+                Ok(roots)
+            })
+            .await;
+        self.record_subtree_root_result(shielded_protocol, &result);
+        result
+    }
+
     /// Fetch historical subtree roots for a shielded pool.
     pub async fn get_subtree_roots(
         &self,
@@ -2013,23 +4334,81 @@ impl LightClient {
         shielded_protocol: ShieldedProtocol,
         max_entries: u32,
     ) -> Result<Vec<SubtreeRoot>> {
-        self.with_retry(|| async {
-            let mut client = self.get_client().await?;
-            let mut request = tonic::Request::new(GetSubtreeRootsArg {
-                start_index,
-                shielded_protocol: shielded_protocol as i32,
-                max_entries,
-            });
-            request.set_timeout(self.config.request_timeout);
+        let mut pool_ready = self.endpoint_pool_is_probed().await;
+        if self.has_failover_endpoints() && !pool_ready {
+            self.start_endpoint_pool_probe().await;
+        }
 
-            let mut stream = client.get_subtree_roots(request).await?.into_inner();
-            let mut roots = Vec::new();
-            while let Some(root) = stream.message().await? {
-                roots.push(root);
+        let mut attempted = HashSet::new();
+        let mut last_error = None;
+        loop {
+            for index in self.subtree_root_candidate_order(shielded_protocol).await {
+                let Some(candidate_endpoint) = self.endpoint_candidate(index) else {
+                    continue;
+                };
+                let identity = normalize_endpoint_identity(&candidate_endpoint.endpoint);
+                if !attempted.insert(identity) {
+                    continue;
+                }
+                let candidate = match self.connected_candidate_client(index).await {
+                    Some(candidate) => candidate,
+                    None if !pool_ready && index == 0 => {
+                        let Some(candidate) = self.candidate_client(index) else {
+                            continue;
+                        };
+                        candidate
+                    }
+                    None => continue,
+                };
+
+                debug!(
+                    endpoint = %candidate.endpoint(),
+                    protocol = ?shielded_protocol,
+                    start_index,
+                    "Requesting subtree roots from validated endpoint"
+                );
+                match candidate
+                    .get_subtree_roots_single_endpoint(start_index, shielded_protocol, max_entries)
+                    .await
+                {
+                    Ok(roots) => {
+                        debug!(
+                            endpoint = %candidate.endpoint(),
+                            protocol = ?shielded_protocol,
+                            roots = roots.len(),
+                            "Subtree-root endpoint completed optional request"
+                        );
+                        return Ok(roots);
+                    }
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(error) => {
+                        debug!(
+                            endpoint = %candidate.endpoint(),
+                            protocol = ?shielded_protocol,
+                            %error,
+                            "Subtree-root endpoint unavailable; trying another validated endpoint"
+                        );
+                        last_error = Some(error);
+                    }
+                }
             }
-            Ok(roots)
-        })
-        .await
+
+            if self.has_failover_endpoints() && !pool_ready {
+                self.wait_for_endpoint_pool_probe().await;
+                pool_ready = self.endpoint_pool_is_probed().await;
+                if pool_ready {
+                    continue;
+                }
+            }
+            break;
+        }
+
+        Err(last_error.unwrap_or_else(|| {
+            Error::Network(format!(
+                "No validated lightwalletd endpoint currently supports {:?} subtree roots",
+                shielded_protocol
+            ))
+        }))
     }
 
     /// Get a single block by height
@@ -2048,6 +4427,58 @@ impl LightClient {
         .await
     }
 
+    /// Move a failed RPC to an already validated, up-to-date pool member.
+    /// Candidate clients have no failover pool and must never rotate the parent.
+    async fn rotate_failed_endpoint(&self) -> bool {
+        if self.ensure_selected_transport().is_err() || !self.has_failover_endpoints() {
+            return false;
+        }
+        let replacement = {
+            let mut state = self.endpoint_pool.write().await;
+            let failed = state.active_index;
+            let failures = state.failures.entry(failed).or_default();
+            *failures = failures.saturating_add(1);
+            let highest_tip = state
+                .healthy_indices
+                .iter()
+                .filter_map(|index| state.tips.get(index))
+                .copied()
+                .max()
+                .unwrap_or(0);
+            let next = state
+                .healthy_indices
+                .iter()
+                .copied()
+                .filter(|index| *index != failed && state.channels.contains_key(index))
+                .filter(|index| {
+                    state.tips.get(index).is_some_and(|tip| {
+                        tip.saturating_add(HISTORICAL_STRIPE_MAX_TIP_LAG) >= highest_tip
+                    })
+                })
+                .min_by_key(|index| {
+                    (
+                        state.failures.get(index).copied().unwrap_or_default(),
+                        state
+                            .probe_latencies
+                            .get(index)
+                            .copied()
+                            .unwrap_or(Duration::MAX),
+                    )
+                });
+            next.and_then(|index| {
+                let channel = state.channels.get(&index)?.clone();
+                state.active_index = index;
+                Some(channel)
+            })
+        };
+        if let Some(channel) = replacement {
+            *self.channel.lock().await = Some(channel);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Execute operation with retry logic
     async fn with_retry<F, Fut, T>(&self, mut operation: F) -> Result<T>
     where
@@ -2058,9 +4489,16 @@ impl LightClient {
         let mut backoff = self.config.retry.initial_backoff;
 
         loop {
-            match operation().await {
+            self.ensure_selected_transport()?;
+            let result = operation().await;
+            match result {
                 Ok(result) => return Ok(result),
                 Err(e) => {
+                    // Retired connections can return a generic gRPC/IO error.
+                    // Do not retry or rotate an old channel after selection.
+                    // Keep an already received success (notably a broadcast
+                    // acknowledgement): cancellation cannot unsend a payment.
+                    self.ensure_selected_transport()?;
                     // Cancellation should return immediately (no retries/backoff).
                     if matches!(e, Error::Cancelled) {
                         return Err(e);
@@ -2080,6 +4518,12 @@ impl LightClient {
                         "Operation failed (attempt {}), retrying in {:?}: {:?}",
                         attempt, backoff, e
                     );
+
+                    // Try a validated alternate immediately; backoff is useful
+                    // when retrying the same server, not before changing servers.
+                    if self.rotate_failed_endpoint().await {
+                        continue;
+                    }
 
                     tokio::time::sleep(jitter_duration(backoff)).await;
 
@@ -2101,7 +4545,12 @@ impl Clone for LightClient {
         // Clone shares the existing channel to avoid reconnect races.
         Self {
             config: self.config.clone(),
+            transport_generation: self.transport_generation,
             channel: Arc::clone(&self.channel),
+            endpoint_pool: Arc::clone(&self.endpoint_pool),
+            endpoint_pool_probe_inflight: Arc::clone(&self.endpoint_pool_probe_inflight),
+            endpoint_pool_probe_notify: Arc::clone(&self.endpoint_pool_probe_notify),
+            subtree_root_capabilities: Arc::clone(&self.subtree_root_capabilities),
         }
     }
 }
@@ -2145,6 +4594,59 @@ fn compute_txid(raw_tx: &[u8]) -> String {
     hex::encode(txid_bytes)
 }
 
+/// A retry of identical bytes can reach a node that already accepted them.
+/// Match only transaction-identity acknowledgements, never a generic duplicate
+/// rejection: duplicate nullifiers or proofs can belong to a different tx.
+fn broadcast_reports_known_transaction(message: &str) -> bool {
+    let message = message.trim().to_ascii_lowercase();
+    let reason = match message.split_once(':') {
+        Some((code, reason)) if code.trim().parse::<i64>().is_ok() => reason.trim(),
+        _ => message.as_str(),
+    };
+    matches!(
+        reason,
+        "already in mempool" | "txn-already-in-mempool" | "transaction already in block chain"
+    )
+}
+
+fn validate_received_subtree_root(
+    root: &SubtreeRoot,
+    expected_index: u64,
+    previous_height: Option<u64>,
+    max_entries: u32,
+    received_count: usize,
+) -> Result<()> {
+    if max_entries != 0 && received_count >= max_entries as usize {
+        return Err(Error::Network(format!(
+            "Lightwalletd returned more than the requested {} subtree roots",
+            max_entries
+        )));
+    }
+    if root.root_hash.len() != 32 {
+        return Err(Error::Network(format!(
+            "Subtree root at expected index {} is {} bytes, expected 32",
+            expected_index,
+            root.root_hash.len()
+        )));
+    }
+    if root.completing_block_hash.len() != 32 {
+        return Err(Error::Network(format!(
+            "Completing block hash at expected subtree index {} is {} bytes, expected 32",
+            expected_index,
+            root.completing_block_hash.len()
+        )));
+    }
+    if let Some(previous_height) = previous_height {
+        if root.completing_block_height <= previous_height {
+            return Err(Error::Network(format!(
+                "Subtree completion height {} at expected index {} is not greater than previous height {}",
+                root.completing_block_height, expected_index, previous_height
+            )));
+        }
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Legacy types for compatibility
 // ============================================================================
@@ -2169,6 +4671,699 @@ pub struct TransactionStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broadcast_acknowledges_only_the_same_known_transaction() {
+        for message in [
+            "already in mempool",
+            "18: already in mempool",
+            "txn-already-in-mempool",
+            "transaction already in block chain",
+        ] {
+            assert!(broadcast_reports_known_transaction(message), "{message}");
+        }
+        for message in [
+            "bad-txns-duplicate-nullifier-requirements-not-met",
+            "bad-txns-sapling-duplicate-nullifier",
+            "bad-spend-description-nullifiers-duplicate",
+            "bad-txns-inputs-duplicate",
+            "duplicate proof",
+            "mempool conflict",
+            "tx-expired",
+            "not already in mempool",
+            "",
+        ] {
+            assert!(!broadcast_reports_known_transaction(message), "{message}");
+        }
+    }
+
+    static TRANSPORT_STATE_TEST_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+    #[tokio::test]
+    async fn inactive_tor_bridge_preferences_do_not_change_direct_transport_identity() {
+        let _guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        let saved = TOR_CONFIG_OVERRIDE.read().unwrap().clone();
+        let before = build_transport_config_from_mode(TransportMode::Direct, None).unwrap();
+        let future_tor = NetTorConfig {
+            use_bridges: true,
+            fallback_to_bridges: true,
+            ..Default::default()
+        };
+        set_tor_config_override(future_tor);
+        let after = build_transport_config_from_mode(TransportMode::Direct, None).unwrap();
+        *TOR_CONFIG_OVERRIDE.write().unwrap() = saved;
+        assert_eq!(before, after);
+        assert!(!after.tor.enabled);
+        assert!(!after.tor.use_bridges);
+        assert!(!after.i2p.enabled);
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_a_queued_initializer_without_clearing_selection_early() {
+        let _guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        shutdown_transport().await;
+        select_transport(TransportMode::Direct, None).unwrap();
+        let direct = build_transport_config_from_mode(TransportMode::Direct, None).unwrap();
+        let manager = GLOBAL_TRANSPORT
+            .clone()
+            .get_or_init(direct.clone())
+            .await
+            .unwrap();
+        let held_initialization = GLOBAL_TRANSPORT.initialization.clone().lock_owned().await;
+        let old_initializer = GLOBAL_TRANSPORT.clone().get_or_init(direct.clone());
+        tokio::pin!(old_initializer);
+        assert!(futures_util::poll!(&mut old_initializer).is_pending());
+        let shutdown = shutdown_transport();
+        tokio::pin!(shutdown);
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        assert!(
+            manager.is_invalidated(),
+            "shutdown must revoke before waiting"
+        );
+        assert_eq!(desired_transport_config(), Some(direct));
+        drop(held_initialization);
+        assert!(matches!(old_initializer.await, Err(Error::Cancelled)));
+        shutdown.await;
+        assert!(GLOBAL_TRANSPORT.clone().get().await.is_none());
+        assert!(desired_transport_config().is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_erase_or_retire_a_newer_selection() {
+        let _guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        shutdown_transport().await;
+        select_transport(TransportMode::Direct, None).unwrap();
+        let direct = build_transport_config_from_mode(TransportMode::Direct, None).unwrap();
+        let old = GLOBAL_TRANSPORT.clone().get_or_init(direct).await.unwrap();
+        let held_initialization = GLOBAL_TRANSPORT.initialization.clone().lock_owned().await;
+        let shutdown = shutdown_transport();
+        tokio::pin!(shutdown);
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        select_transport(
+            TransportMode::Socks5,
+            Some("socks5h://127.0.0.1:9050".into()),
+        )
+        .unwrap();
+        let proxy_config = build_transport_config_from_mode(
+            TransportMode::Socks5,
+            Some("socks5h://127.0.0.1:9050"),
+        )
+        .unwrap();
+        let initializer = GLOBAL_TRANSPORT.clone().get_or_init(proxy_config.clone());
+        drop(held_initialization);
+        let ((), new) = tokio::join!(shutdown, initializer);
+        let new = new.unwrap();
+        assert_eq!(desired_transport_config(), Some(proxy_config));
+        assert!(old.is_invalidated());
+        assert!(!new.is_invalidated());
+        assert!(Arc::ptr_eq(
+            &new,
+            &GLOBAL_TRANSPORT.clone().get().await.unwrap()
+        ));
+        shutdown_transport().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_invalidates_clients_from_before_and_during_teardown() {
+        let _guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        shutdown_transport().await;
+        select_transport(TransportMode::Direct, None).unwrap();
+        let old = LightClient::with_config(LightClientConfig::direct(DEFAULT_LIGHTD_URL));
+        let held_initialization = GLOBAL_TRANSPORT.initialization.clone().lock_owned().await;
+        let shutdown = shutdown_transport();
+        tokio::pin!(shutdown);
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        let during = LightClient::with_config(LightClientConfig::direct(DEFAULT_LIGHTD_URL));
+        assert!(matches!(
+            old.ensure_selected_transport(),
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            during.ensure_selected_transport(),
+            Err(Error::Cancelled)
+        ));
+        drop(held_initialization);
+        shutdown.await;
+        assert!(matches!(
+            old.ensure_selected_transport(),
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            during.ensure_selected_transport(),
+            Err(Error::Cancelled)
+        ));
+        let fresh = LightClient::with_config(LightClientConfig::direct(DEFAULT_LIGHTD_URL));
+        assert!(fresh.ensure_selected_transport().is_ok());
+    }
+
+    #[tokio::test]
+    async fn transport_selection_retires_the_old_manager_synchronously() {
+        let _guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        shutdown_transport().await;
+        select_transport(TransportMode::Direct, None).unwrap();
+        let direct = build_transport_config_from_mode(TransportMode::Direct, None).unwrap();
+        let manager = GLOBAL_TRANSPORT
+            .clone()
+            .get_or_init(direct.clone())
+            .await
+            .unwrap();
+
+        select_transport(TransportMode::Direct, None).unwrap();
+        assert!(
+            !manager.is_invalidated(),
+            "an unchanged selection is idempotent"
+        );
+        select_transport(
+            TransportMode::Socks5,
+            Some("socks5h://127.0.0.1:9050".into()),
+        )
+        .unwrap();
+        assert!(
+            manager.is_invalidated(),
+            "revocation must not wait for bootstrap"
+        );
+        assert!(GLOBAL_TRANSPORT.clone().get().await.is_none());
+        let proxy_config = build_transport_config_from_mode(
+            TransportMode::Socks5,
+            Some("socks5h://127.0.0.1:9050"),
+        )
+        .unwrap();
+        let proxy = GLOBAL_TRANSPORT
+            .clone()
+            .get_or_init(proxy_config.clone())
+            .await
+            .unwrap();
+        assert!(proxy.matches_config(&proxy_config));
+        assert!(!proxy.is_invalidated());
+        assert!(!Arc::ptr_eq(&manager, &proxy));
+
+        select_transport(TransportMode::Direct, None).unwrap();
+        let returned_direct = GLOBAL_TRANSPORT.clone().get_or_init(direct).await.unwrap();
+        assert!(proxy.is_invalidated());
+        assert!(
+            manager.is_invalidated(),
+            "old Direct streams must never resurrect"
+        );
+        assert!(!Arc::ptr_eq(&manager, &returned_direct));
+        shutdown_transport().await;
+    }
+
+    #[tokio::test]
+    async fn stale_client_cannot_read_a_cached_pool_tip_or_dispatch_an_rpc() {
+        let _guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        shutdown_transport().await;
+        select_transport(TransportMode::Direct, None).unwrap();
+        let client = auto_pool_client(TransportMode::Direct);
+        seed_endpoint_pool(&client, &[1000, 1000], &[]).await;
+        let channel = Endpoint::from_static("http://127.0.0.1:2").connect_lazy();
+        *client.channel.lock().await = Some(channel.clone());
+        client
+            .endpoint_pool
+            .write()
+            .await
+            .channels
+            .insert(0, channel);
+
+        select_transport(
+            TransportMode::Socks5,
+            Some("socks5h://127.0.0.1:9050".into()),
+        )
+        .unwrap();
+        assert!(matches!(
+            client.get_latest_block().await,
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(client.get_client().await, Err(Error::Cancelled)));
+        assert!(client.canonical_pool_tip(false).await.is_none());
+        assert!(client.connected_candidate_client(0).await.is_none());
+        assert!(!client.rotate_failed_endpoint().await);
+        shutdown_transport().await;
+    }
+
+    #[tokio::test]
+    async fn transport_change_during_rpc_returns_cancellation_without_retry() {
+        let _guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        shutdown_transport().await;
+        select_transport(TransportMode::Direct, None).unwrap();
+        let client = LightClient::with_config(LightClientConfig::direct(DEFAULT_LIGHTD_URL));
+        let attempts = AtomicU64::new(0);
+        let result: Result<()> = client
+            .with_retry(|| async {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                select_transport(
+                    TransportMode::Socks5,
+                    Some("socks5h://127.0.0.1:9050".into()),
+                )?;
+                Err(Error::Network("retired stream".into()))
+            })
+            .await;
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        shutdown_transport().await;
+    }
+
+    #[tokio::test]
+    async fn completed_rpc_acknowledgement_survives_a_transport_change() {
+        let _guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        shutdown_transport().await;
+        select_transport(TransportMode::Direct, None).unwrap();
+        let client = LightClient::with_config(LightClientConfig::direct(DEFAULT_LIGHTD_URL));
+        let acknowledgement = client
+            .with_retry(|| async {
+                // Represent a response accepted just before selection changes.
+                select_transport(
+                    TransportMode::Socks5,
+                    Some("socks5h://127.0.0.1:9050".into()),
+                )?;
+                Ok("accepted transaction")
+            })
+            .await
+            .unwrap();
+        assert_eq!(acknowledgement, "accepted transaction");
+        shutdown_transport().await;
+    }
+
+    #[tokio::test]
+    async fn disconnect_discards_all_retained_pool_channels() {
+        let _guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        shutdown_transport().await;
+        let client = auto_pool_client(TransportMode::Direct);
+        seed_endpoint_pool(&client, &[1000, 1000], &[]).await;
+        let channel = Endpoint::from_static("http://127.0.0.1:2").connect_lazy();
+        *client.channel.lock().await = Some(channel.clone());
+        client
+            .endpoint_pool
+            .write()
+            .await
+            .channels
+            .insert(0, channel);
+
+        client.disconnect().await;
+        assert!(client.channel.lock().await.is_none());
+        let pool = client.endpoint_pool.read().await;
+        assert!(pool.channels.is_empty());
+        assert!(pool.tips.is_empty());
+        assert!(!pool.probed);
+    }
+
+    fn auto_pool_client(transport: TransportMode) -> LightClient {
+        let mut config = LightClientConfig::direct(DEFAULT_LIGHTD_URL);
+        config.transport = transport;
+        if transport == TransportMode::Socks5 {
+            config.socks5_url = Some("socks5://127.0.0.1:9050".to_string());
+        }
+        LightClient::with_config(config.with_pirate_mainnet_auto_pool())
+    }
+
+    async fn seed_endpoint_pool(client: &LightClient, tips: &[u64], failures: &[(usize, u32)]) {
+        let mut state = Arc::clone(&client.endpoint_pool).write_owned().await;
+        state.probed = true;
+        state.healthy_indices = (0..tips.len()).collect();
+        state.tips = tips.iter().copied().enumerate().collect();
+        state.probe_latencies = (0..tips.len())
+            .map(|index| (index, Duration::from_millis((index + 1) as u64)))
+            .collect();
+        state.failures = failures.iter().copied().collect();
+    }
+
+    #[tokio::test]
+    async fn historical_worker_keeps_its_endpoint_when_parent_pool_changes() {
+        let _guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        clear_desired_transport_config();
+        let parent = auto_pool_client(TransportMode::Direct);
+        seed_endpoint_pool(&parent, &[1000, 1000], &[]).await;
+        {
+            let mut state = parent.endpoint_pool.write().await;
+            state.active_index = 1;
+            state.channels.insert(
+                1,
+                Endpoint::from_static("http://127.0.0.1:2").connect_lazy(),
+            );
+        }
+        let worker = parent.connected_candidate_client(1).await.unwrap();
+        assert_eq!(
+            worker.endpoint(),
+            parent.endpoint_candidate(1).unwrap().endpoint
+        );
+        assert_eq!(worker.candidate_order(1000).await, vec![0]);
+        assert!(worker.historical_stripe_plan(1, 1000).await.is_none());
+        let bound = worker.connected_candidate_client(0).await.unwrap();
+        assert!(Arc::ptr_eq(&bound.channel, &worker.channel));
+        // Revalidation can temporarily leave the parent with no healthy members.
+        {
+            let mut state = parent.endpoint_pool.write().await;
+            state.channels.clear();
+            state.healthy_indices.clear();
+        }
+        assert_eq!(worker.candidate_order(1000).await, vec![0]);
+        assert!(worker.historical_stripe_plan(1, 1_000_000).await.is_none());
+        let connection = worker.connected_candidate_client(0).await.unwrap();
+        assert_eq!(connection.endpoint(), worker.endpoint());
+        assert!(Arc::ptr_eq(&connection.channel, &worker.channel));
+        worker.record_candidate_success(0).await;
+        worker.record_candidate_failure(0).await;
+        let state = parent.endpoint_pool.read().await;
+        assert_eq!(state.active_index, 1);
+        assert!(state.failures.is_empty());
+        assert!(eligible_candidate_order(&state, 1000).is_empty());
+    }
+
+    #[tokio::test]
+    async fn block_delivery_outweighs_probe_latency_but_not_failures_or_height() {
+        let client = auto_pool_client(TransportMode::Direct);
+        seed_endpoint_pool(&client, &[1000, 1000, 999], &[]).await;
+        let slow = client.candidate_client(0).unwrap();
+        let fast = client.candidate_client(1).unwrap();
+        slow.record_block_delivery(1024, Duration::from_secs(1))
+            .await;
+        fast.record_block_delivery(1024 * 1024, Duration::from_secs(1))
+            .await;
+        assert_eq!(client.candidate_order(1000).await, vec![1, 0]);
+        client.record_candidate_failure(1).await;
+        assert_eq!(client.candidate_order(1000).await, vec![0, 1]);
+        client.record_candidate_success(1).await;
+        assert_eq!(client.candidate_order(1000).await, vec![1, 0]);
+        // A single good sample cannot erase sustained slow delivery.
+        slow.record_block_delivery(2048, Duration::from_secs(1))
+            .await;
+        assert_eq!(client.candidate_order(1000).await, vec![1, 0]);
+    }
+
+    #[tokio::test]
+    async fn validated_empty_pool_cannot_reuse_generic_active_channel() {
+        let client = auto_pool_client(TransportMode::Direct);
+        seed_endpoint_pool(&client, &[], &[]).await;
+        *client.channel.lock().await =
+            Some(Endpoint::from_static("http://127.0.0.1:2").connect_lazy());
+        assert!(client.connected_candidate_client(0).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_download_does_not_reconnect_or_advance_resume_height() {
+        let _guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        clear_desired_transport_config();
+        let client = auto_pool_client(TransportMode::Tor);
+        let (sender, receiver) = mpsc::channel(1);
+        drop(receiver);
+        let mut assembler = OrderedBlockAssembler::with_limits(100, 200, 4096, 10).unwrap();
+        let result = client
+            .stream_remaining_with_failover(200, None, &AtomicU64::new(10), &sender, &mut assembler)
+            .await;
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(assembler.next_height(), 100);
+        assert!(!client.endpoint_pool_probe_inflight.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn recovery_waits_for_refresh_even_when_pool_was_previously_probed() {
+        let client = auto_pool_client(TransportMode::Direct);
+        seed_endpoint_pool(&client, &[], &[]).await;
+        client
+            .endpoint_pool_probe_inflight
+            .store(true, Ordering::Release);
+        assert!(tokio::time::timeout(
+            Duration::from_millis(20),
+            client.wait_for_endpoint_pool_probe()
+        )
+        .await
+        .is_err());
+        client
+            .endpoint_pool_probe_inflight
+            .store(false, Ordering::Release);
+        client.wait_for_endpoint_pool_probe().await;
+    }
+
+    #[tokio::test]
+    async fn recovery_reprobes_a_previously_empty_pool_concurrently() {
+        let _guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        clear_desired_transport_config();
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let alternate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = LightClient::with_config(
+            LightClientConfig::direct(&format!("http://{}", primary.local_addr().unwrap()))
+                .with_failover_endpoint(LightClientEndpoint::new(format!(
+                    "http://{}",
+                    alternate.local_addr().unwrap()
+                ))),
+        );
+        GLOBAL_TRANSPORT
+            .clone()
+            .get_or_init(build_transport_config(&client.config).unwrap())
+            .await
+            .unwrap();
+        seed_endpoint_pool(&client, &[], &[]).await;
+        assert!(!client.start_endpoint_pool_probe().await);
+        assert!(client.start_endpoint_pool_probe_inner(true).await);
+        assert!(!client.start_endpoint_pool_probe_inner(true).await);
+        let connections = tokio::time::timeout(Duration::from_secs(5), async {
+            let (first, _) = primary.accept().await.unwrap();
+            let (second, _) = alternate.accept().await.unwrap();
+            (first, second)
+        })
+        .await
+        .expect("recovery must retry both endpoints concurrently");
+        drop(connections);
+        client.wait_for_endpoint_pool_probe().await;
+        assert!(client.endpoint_pool.read().await.healthy_indices.is_empty());
+        shutdown_transport().await;
+    }
+
+    #[tokio::test]
+    async fn auto_connect_probes_alternates_while_primary_is_stalled() {
+        let _guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        clear_desired_transport_config();
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let alternate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = LightClient::with_config(
+            LightClientConfig::direct(&format!("http://{}", primary.local_addr().unwrap()))
+                .with_failover_endpoint(LightClientEndpoint::new(format!(
+                    "http://{}",
+                    alternate.local_addr().unwrap()
+                ))),
+        );
+        let outcome = {
+            let connect = client.connect();
+            tokio::pin!(connect);
+            tokio::select! {
+                result = &mut connect => panic!("stalled servers unexpectedly completed: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(5), async {
+                    // Keep both sockets open without replying to HTTP/2. The
+                    // alternate must connect before the primary can time out.
+                    let (primary_socket, _) = primary.accept().await.unwrap();
+                    let (alternate_socket, _) = alternate.accept().await.unwrap();
+                    (primary_socket, alternate_socket)
+                }) => result,
+            }
+        };
+        shutdown_transport().await;
+        assert!(
+            outcome.is_ok(),
+            "Auto waited for the stalled primary before probing its alternate"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_rpc_retry_uses_a_fresh_validated_alternate() {
+        let _guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        clear_desired_transport_config();
+        let client = auto_pool_client(TransportMode::Direct);
+        seed_endpoint_pool(&client, &[1_000, 900, 1_000], &[]).await;
+        {
+            let mut state = client.endpoint_pool.write().await;
+            for index in 0..3 {
+                let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+                state.channels.insert(index, channel);
+            }
+        }
+        let result = client
+            .with_retry(|| async {
+                let index = client.endpoint_pool.read().await.active_index;
+                if index == 0 {
+                    Err(Error::Connection("primary unavailable".into()))
+                } else {
+                    Ok(index)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, 2, "stale alternate must be skipped");
+        assert!(client.is_connected());
+    }
+
+    #[tokio::test]
+    async fn auto_does_not_rotate_on_cancellation_or_permanent_rpc_errors() {
+        let _guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        clear_desired_transport_config();
+        let client = auto_pool_client(TransportMode::Direct);
+        seed_endpoint_pool(&client, &[1_000, 1_000], &[]).await;
+        for error in [
+            Error::Cancelled,
+            Error::Status(tonic::Status::permission_denied("denied")),
+        ] {
+            let pending = Mutex::new(Some(error));
+            let result: Result<()> = client
+                .with_retry(|| async { Err(pending.lock().await.take().expect("must not retry")) })
+                .await;
+            assert!(result.is_err());
+            assert_eq!(client.endpoint_pool.read().await.active_index, 0);
+            assert!(client.endpoint_pool.read().await.failures.is_empty());
+        }
+    }
+
+    fn valid_subtree_root(height: u64) -> SubtreeRoot {
+        SubtreeRoot {
+            root_hash: vec![1; 32],
+            completing_block_hash: vec![2; 32],
+            completing_block_height: height,
+        }
+    }
+
+    fn compact_block(height: u64, hash_byte: u8, previous_hash: Vec<u8>) -> CompactBlock {
+        CompactBlock {
+            proto_version: 1,
+            height,
+            hash: vec![hash_byte; 32],
+            prev_hash: previous_hash,
+            time: height as u32,
+            header: Vec::new(),
+            transactions: Vec::new(),
+        }
+    }
+
+    async fn buffered_chunk(
+        chunk: CompactBlockChunk,
+        permits: Arc<Semaphore>,
+    ) -> BufferedStripeChunk {
+        BufferedStripeChunk {
+            chunk,
+            _permit: permits.acquire_owned().await.expect("buffer permit"),
+        }
+    }
+
+    #[test]
+    fn validates_received_subtree_roots() {
+        validate_received_subtree_root(&valid_subtree_root(100), 5, None, 0, 0)
+            .expect("valid first subtree root");
+        validate_received_subtree_root(&valid_subtree_root(200), 6, Some(100), 2, 1)
+            .expect("valid second subtree root");
+    }
+
+    #[test]
+    fn single_endpoint_subtree_root_capability_recovers_on_success() {
+        let client = LightClient::new("https://roots.example:443".to_string());
+        assert!(client.subtree_root_probe_allowed(ShieldedProtocol::Sapling));
+        assert!(client.subtree_root_probe_allowed(ShieldedProtocol::Ironwood));
+
+        client.record_subtree_root_timeout(ShieldedProtocol::Sapling);
+        assert!(!client.subtree_root_probe_allowed(ShieldedProtocol::Sapling));
+        assert!(client.subtree_root_probe_allowed(ShieldedProtocol::Ironwood));
+
+        let success = Ok(Vec::new());
+        client.record_subtree_root_result(ShieldedProtocol::Sapling, &success);
+        assert!(client.subtree_root_probe_allowed(ShieldedProtocol::Sapling));
+    }
+
+    #[tokio::test]
+    async fn subtree_root_capabilities_are_scoped_to_the_actual_endpoint() {
+        let client = auto_pool_client(TransportMode::Direct);
+        seed_endpoint_pool(&client, &[1_000, 1_000, 1_000], &[]).await;
+        let primary = client.candidate_client(0).expect("primary endpoint");
+        let crypto_forge = client.candidate_client(1).expect("alternate endpoint");
+
+        let unsupported: Result<Vec<SubtreeRoot>> = Err(Error::Status(
+            tonic::Status::unimplemented("GetSubtreeRoots is unavailable"),
+        ));
+        primary.record_subtree_root_result(ShieldedProtocol::Sapling, &unsupported);
+        let success = Ok(Vec::new());
+        crypto_forge.record_subtree_root_result(ShieldedProtocol::Sapling, &success);
+
+        assert!(client.subtree_root_probe_allowed(ShieldedProtocol::Sapling));
+        assert!(client.subtree_root_probe_allowed(ShieldedProtocol::Ironwood));
+        let order = client
+            .subtree_root_candidate_order(ShieldedProtocol::Sapling)
+            .await;
+        assert_eq!(order.first(), Some(&1));
+        assert!(!order.contains(&0));
+    }
+
+    #[tokio::test]
+    async fn subtree_root_routing_uses_only_validated_pool_members() {
+        let client = auto_pool_client(TransportMode::Direct);
+        seed_endpoint_pool(&client, &[1_000, 1_000, 1_000], &[]).await;
+        {
+            let mut state = client.endpoint_pool.write().await;
+            state.healthy_indices = vec![0, 2];
+        }
+        let unvalidated = client.candidate_client(1).expect("unvalidated endpoint");
+        let success = Ok(Vec::new());
+        unvalidated.record_subtree_root_result(ShieldedProtocol::Sapling, &success);
+
+        let order = client
+            .subtree_root_candidate_order(ShieldedProtocol::Sapling)
+            .await;
+        assert_eq!(order, vec![0, 2]);
+    }
+
+    #[test]
+    fn automatic_pool_timeout_is_not_attributed_to_its_primary() {
+        let client = auto_pool_client(TransportMode::Direct);
+        client.record_subtree_root_timeout(ShieldedProtocol::Sapling);
+
+        assert!(client.subtree_root_probe_allowed(ShieldedProtocol::Sapling));
+        assert_eq!(
+            client.subtree_root_capability(DEFAULT_LIGHTD_URL, ShieldedProtocol::Sapling),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_received_subtree_roots() {
+        let mut short_root = valid_subtree_root(100);
+        short_root.root_hash.pop();
+        let mut short_block_hash = valid_subtree_root(100);
+        short_block_hash.completing_block_hash.pop();
+
+        let cases = [
+            (short_root, None, 0, 0, "is 31 bytes, expected 32"),
+            (short_block_hash, None, 0, 0, "is 31 bytes, expected 32"),
+            (
+                valid_subtree_root(100),
+                Some(100),
+                0,
+                1,
+                "is not greater than previous height",
+            ),
+            (
+                valid_subtree_root(99),
+                Some(100),
+                0,
+                1,
+                "is not greater than previous height",
+            ),
+            (
+                valid_subtree_root(200),
+                Some(100),
+                1,
+                1,
+                "more than the requested 1 subtree roots",
+            ),
+        ];
+
+        for (root, previous_height, max_entries, received_count, expected_error) in cases {
+            let err = validate_received_subtree_root(
+                &root,
+                5 + received_count as u64,
+                previous_height,
+                max_entries,
+                received_count,
+            )
+            .expect_err("malformed subtree root was accepted");
+            assert!(
+                err.to_string().contains(expected_error),
+                "unexpected error: {err}"
+            );
+        }
+    }
 
     #[test]
     fn test_default_config() {
@@ -2200,29 +5395,6 @@ mod tests {
         assert_eq!(tor_first, Duration::from_secs(120));
         assert_eq!(tor_next, Duration::from_secs(60));
         assert!(tor_request > direct_request);
-    }
-
-    #[test]
-    fn test_effective_transport_mode_forces_direct_for_local_endpoints() {
-        // Local endpoints over Tor/Socks5 are forced to Direct.
-        assert_eq!(
-            effective_transport_mode("http://127.0.0.1:9067", TransportMode::Tor),
-            TransportMode::Direct
-        );
-        assert_eq!(
-            effective_transport_mode("https://192.168.1.5:8067", TransportMode::Socks5),
-            TransportMode::Direct
-        );
-        // Remote endpoints keep their configured transport.
-        assert_eq!(
-            effective_transport_mode("https://lightd.example.com:9067", TransportMode::Tor),
-            TransportMode::Tor
-        );
-        // Direct stays Direct regardless of host.
-        assert_eq!(
-            effective_transport_mode("https://lightd.example.com:9067", TransportMode::Direct),
-            TransportMode::Direct
-        );
     }
 
     #[test]
@@ -2265,6 +5437,452 @@ mod tests {
             config.tls.spki_pin,
             Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string())
         );
+    }
+
+    #[test]
+    fn canonical_mainnet_pool_contains_only_curated_tls_servers() {
+        assert_eq!(MAINNET_AUTO_LIGHTD_URLS.len(), 7);
+        for endpoint in MAINNET_AUTO_LIGHTD_URLS {
+            assert!(endpoint.starts_with("https://"), "{endpoint}");
+            assert!(is_pirate_mainnet_auto_endpoint(endpoint), "{endpoint}");
+        }
+        assert!(!MAINNET_AUTO_LIGHTD_URLS.contains(&"https://lightd.pirate.black:443"));
+        for endpoint in [
+            "http://64.23.167.130:9067",
+            "http://example.com:9067",
+            "http://lx34l6evvk7vynbulx6brxqyzzes4balb3owhteb4jyqpdoosbfc3oid.onion:9067",
+        ] {
+            assert!(!is_pirate_mainnet_auto_endpoint(endpoint), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn automatic_pool_preserves_transport_and_endpoint_tls_identity() {
+        for transport in [
+            TransportMode::Direct,
+            TransportMode::Tor,
+            TransportMode::Socks5,
+        ] {
+            let client = auto_pool_client(transport);
+            assert_eq!(client.endpoint_count(), MAINNET_AUTO_LIGHTD_URLS.len());
+            let mut identities = vec![normalize_endpoint_identity(client.endpoint())];
+            for index in 1..client.endpoint_count() {
+                let candidate = client.candidate_client(index).expect("pool candidate");
+                assert_eq!(candidate.config.transport, transport);
+                assert_eq!(candidate.config.socks5_url, client.config.socks5_url);
+                assert!(candidate.config.tls.enabled);
+                assert!(candidate.config.tls.spki_pin.is_none());
+                identities.push(normalize_endpoint_identity(candidate.endpoint()));
+            }
+            identities.sort();
+            identities.dedup();
+            assert_eq!(identities.len(), MAINNET_AUTO_LIGHTD_URLS.len());
+        }
+    }
+
+    #[test]
+    fn endpoint_pool_probe_is_reserved_for_large_network_ranges() {
+        assert!(!should_probe_historical_pool(
+            TransportMode::Direct,
+            1_000,
+            1_511
+        ));
+        assert!(should_probe_historical_pool(
+            TransportMode::Direct,
+            1_000,
+            1_512
+        ));
+        assert!(should_probe_historical_pool(
+            TransportMode::Tor,
+            1_000,
+            2_000
+        ));
+        assert!(!should_probe_historical_pool(
+            TransportMode::I2p,
+            1_000,
+            2_000
+        ));
+    }
+
+    #[test]
+    fn cloned_clients_share_endpoint_probe_coordination() {
+        let client = auto_pool_client(TransportMode::Direct);
+        let clone = client.clone();
+
+        assert!(Arc::ptr_eq(
+            &client.endpoint_pool_probe_inflight,
+            &clone.endpoint_pool_probe_inflight
+        ));
+        assert!(Arc::ptr_eq(
+            &client.endpoint_pool_probe_notify,
+            &clone.endpoint_pool_probe_notify
+        ));
+    }
+
+    #[test]
+    fn pinned_custom_and_i2p_endpoints_remain_single_source() {
+        let pinned = LightClientConfig::direct(DEFAULT_LIGHTD_URL)
+            .with_spki_pin("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+            .with_pirate_mainnet_auto_pool();
+        assert!(pinned.failover_endpoints.is_empty());
+
+        let custom =
+            LightClientConfig::direct("https://example.com:443").with_pirate_mainnet_auto_pool();
+        assert!(custom.failover_endpoints.is_empty());
+
+        let mut i2p = LightClientConfig::direct(DEFAULT_LIGHTD_URL);
+        i2p.transport = TransportMode::I2p;
+        assert!(i2p
+            .with_pirate_mainnet_auto_pool()
+            .failover_endpoints
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn historical_striping_uses_current_sources_and_preserves_tip_margin() {
+        let client = auto_pool_client(TransportMode::Direct);
+        seed_endpoint_pool(&client, &[1_000, 995, 1_000, 900], &[]).await;
+
+        let plan = client
+            .historical_stripe_plan(100, 1_001)
+            .await
+            .expect("historical stripe plan");
+        assert_eq!(plan.candidate_indices, vec![0, 1, 2]);
+        assert_eq!(plan.end_exclusive, 896);
+    }
+
+    #[tokio::test]
+    async fn historical_striping_respects_transport_and_failure_bounds() {
+        let tor_client = auto_pool_client(TransportMode::Tor);
+        seed_endpoint_pool(
+            &tor_client,
+            &[2_000, 2_000, 2_000, 2_000],
+            &[(0, HISTORICAL_STRIPE_SOURCE_FAILURES)],
+        )
+        .await;
+        let plan = tor_client
+            .historical_stripe_plan(1_000, 1_900)
+            .await
+            .expect("Tor stripe plan");
+        assert_eq!(plan.candidate_indices, vec![1, 2]);
+
+        let i2p_client = auto_pool_client(TransportMode::I2p);
+        seed_endpoint_pool(&i2p_client, &[2_000, 2_000], &[]).await;
+        assert!(i2p_client
+            .historical_stripe_plan(1_000, 1_900)
+            .await
+            .is_none());
+
+        let short_client = auto_pool_client(TransportMode::Direct);
+        seed_endpoint_pool(&short_client, &[2_000, 2_000], &[]).await;
+        assert!(short_client
+            .historical_stripe_plan(1_000, 1_511)
+            .await
+            .is_none());
+    }
+
+    #[test]
+    fn historical_handoff_memory_is_bounded_across_sources() {
+        for source_count in 1..=HISTORICAL_STRIPE_MAX_SOURCES {
+            let per_source =
+                historical_source_buffer_bytes(HISTORICAL_STRIPE_HANDOFF_BYTES, source_count);
+            assert!(per_source >= 1);
+            assert!(
+                per_source.saturating_mul(source_count as u64) <= HISTORICAL_STRIPE_HANDOFF_BYTES
+            );
+        }
+    }
+
+    #[test]
+    fn quarantined_incomplete_source_leaves_striped_mode() {
+        let range = StripeRange {
+            start: 1_000,
+            end_exclusive: 1_256,
+            attempt: 2,
+        };
+        assert!(should_leave_historical_striping(
+            range,
+            1_128,
+            HISTORICAL_STRIPE_SOURCE_FAILURES,
+            5,
+        ));
+        assert!(!should_leave_historical_striping(range, 1_128, 1, 5,));
+        assert!(!should_leave_historical_striping(
+            range,
+            range.end_exclusive,
+            HISTORICAL_STRIPE_SOURCE_FAILURES,
+            5,
+        ));
+    }
+
+    #[test]
+    fn active_endpoint_prefers_the_selected_primary_unless_it_is_stale() {
+        let healthy = vec![0, 1, 2];
+        let latencies = HashMap::from([
+            (0, Duration::from_millis(20)),
+            (1, Duration::from_millis(5)),
+            (2, Duration::from_millis(10)),
+        ]);
+        let current_tips = HashMap::from([(0, 1_000), (1, 1_010), (2, 1_010)]);
+        assert_eq!(
+            preferred_active_endpoint(&healthy, &current_tips, &latencies),
+            Some(0)
+        );
+
+        let stale_tips = HashMap::from([(0, 900), (1, 1_010), (2, 1_010)]);
+        assert_eq!(
+            preferred_active_endpoint(&healthy, &stale_tips, &latencies),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn candidate_order_requires_a_fresh_tip_at_the_requested_height() {
+        let mut state = EndpointPoolState {
+            probed: true,
+            active_index: 0,
+            healthy_indices: vec![0, 1, 2],
+            tips: HashMap::from([(0, 1_000), (1, 1_000), (2, 999)]),
+            ..EndpointPoolState::default()
+        };
+
+        assert!(eligible_candidate_order(&state, 1_001).is_empty());
+
+        state.tips.insert(1, 1_001);
+        assert_eq!(eligible_candidate_order(&state, 1_001), vec![1]);
+    }
+
+    #[test]
+    fn compact_cache_readiness_accepts_the_served_advertised_tip() {
+        let info = proto::LightdInfo {
+            block_height: 1_010,
+            estimated_height: 1_010,
+            ..proto::LightdInfo::default()
+        };
+        let advertised_tip = BlockId {
+            height: 1_010,
+            hash: vec![7; 32],
+        };
+        let compact_tip: proto::CompactBlock = compact_block(1_010, 7, vec![6; 32]).into();
+
+        validate_compact_cache_tip(&info, &advertised_tip, &compact_tip)
+            .expect("matching compact-cache tip should be ready");
+    }
+
+    #[test]
+    fn compact_cache_readiness_rejects_an_empty_or_stale_cache() {
+        let synced_info = proto::LightdInfo {
+            block_height: 1_010,
+            estimated_height: 1_010,
+            ..proto::LightdInfo::default()
+        };
+        let empty_tip = BlockId {
+            height: 0,
+            hash: Vec::new(),
+        };
+        let empty_block: proto::CompactBlock = compact_block(0, 0, Vec::new()).into();
+        let empty_error = validate_compact_cache_tip(&synced_info, &empty_tip, &empty_block)
+            .expect_err("empty cache must not be ready");
+        assert!(empty_error.to_string().contains("empty tip"));
+
+        let reindexing_info = proto::LightdInfo {
+            block_height: 700,
+            estimated_height: 1_010,
+            ..proto::LightdInfo::default()
+        };
+        let stale_tip = BlockId {
+            height: 700,
+            hash: vec![7; 32],
+        };
+        let stale_block: proto::CompactBlock = compact_block(700, 7, vec![6; 32]).into();
+        let stale_error = validate_compact_cache_tip(&reindexing_info, &stale_tip, &stale_block)
+            .expect_err("a reindexing server must not advertise a stale cache as ready");
+        assert!(stale_error
+            .to_string()
+            .contains("trails reported network height"));
+    }
+
+    #[test]
+    fn compact_cache_readiness_rejects_inconsistent_tip_blocks() {
+        let info = proto::LightdInfo {
+            block_height: 1_010,
+            estimated_height: 1_010,
+            ..proto::LightdInfo::default()
+        };
+        let advertised_tip = BlockId {
+            height: 1_010,
+            hash: vec![7; 32],
+        };
+
+        let wrong_height: proto::CompactBlock = compact_block(1_009, 7, vec![6; 32]).into();
+        let height_error = validate_compact_cache_tip(&info, &advertised_tip, &wrong_height)
+            .expect_err("wrong compact-block height must not be ready");
+        assert!(height_error.to_string().contains("returned compact block"));
+
+        let wrong_hash: proto::CompactBlock = compact_block(1_010, 8, vec![6; 32]).into();
+        let hash_error = validate_compact_cache_tip(&info, &advertised_tip, &wrong_hash)
+            .expect_err("wrong compact-block hash must not be ready");
+        assert!(hash_error.to_string().contains("advertised tip hash"));
+
+        let malformed_hash_tip = BlockId {
+            height: 1_010,
+            hash: vec![7; 31],
+        };
+        let valid_block: proto::CompactBlock = compact_block(1_010, 7, vec![6; 32]).into();
+        let malformed_error = validate_compact_cache_tip(&info, &malformed_hash_tip, &valid_block)
+            .expect_err("malformed advertised hash must not be ready");
+        assert!(malformed_error.to_string().contains("31 bytes"));
+    }
+
+    #[test]
+    fn refreshed_pool_tip_prefers_the_fastest_endpoint_at_the_highest_height() {
+        let healthy = vec![0, 1, 2];
+        let tips = HashMap::from([(0, 1_000), (1, 1_010), (2, 1_010)]);
+        let latencies = HashMap::from([
+            (0, Duration::from_millis(2)),
+            (1, Duration::from_millis(20)),
+            (2, Duration::from_millis(5)),
+        ]);
+
+        assert_eq!(
+            highest_tip_endpoint(&healthy, &tips, &latencies),
+            Some((2, 1_010))
+        );
+    }
+
+    #[tokio::test]
+    async fn striped_chunks_wait_for_and_preserve_canonical_order() {
+        let permits = Arc::new(Semaphore::new(2));
+        let mut buffered = BTreeMap::new();
+        buffered.insert(
+            11,
+            buffered_chunk(
+                CompactBlockChunk {
+                    blocks: vec![compact_block(11, 11, vec![10; 32])],
+                    encoded_block_bytes: vec![20],
+                    encoded_bytes: 20,
+                    endpoint: "second.example".to_string(),
+                },
+                Arc::clone(&permits),
+            )
+            .await,
+        );
+        let mut assembler = OrderedBlockAssembler::with_limits(10, 12, 100, 1).unwrap();
+        let target = AtomicU64::new(1);
+        let (sender, mut receiver) = mpsc::channel(2);
+
+        LightClient::flush_canonical_stripe_chunks(&mut buffered, &mut assembler, &target, &sender)
+            .await
+            .unwrap();
+        assert!(receiver.try_recv().is_err());
+
+        buffered.insert(
+            10,
+            buffered_chunk(
+                CompactBlockChunk {
+                    blocks: vec![compact_block(10, 10, vec![9; 32])],
+                    encoded_block_bytes: vec![20],
+                    encoded_bytes: 20,
+                    endpoint: "first.example".to_string(),
+                },
+                permits,
+            )
+            .await,
+        );
+        LightClient::flush_canonical_stripe_chunks(&mut buffered, &mut assembler, &target, &sender)
+            .await
+            .unwrap();
+
+        let first = receiver.recv().await.unwrap().unwrap();
+        let second = receiver.recv().await.unwrap().unwrap();
+        assert_eq!(first.start_height(), Some(10));
+        assert_eq!(second.start_height(), Some(11));
+        assert!(assembler.is_complete());
+    }
+
+    #[tokio::test]
+    async fn striped_chunks_reject_cross_source_chain_discontinuity() {
+        let permits = Arc::new(Semaphore::new(2));
+        let mut buffered = BTreeMap::new();
+        for (height, previous_hash) in [(20, vec![19; 32]), (21, vec![99; 32])] {
+            buffered.insert(
+                height,
+                buffered_chunk(
+                    CompactBlockChunk {
+                        blocks: vec![compact_block(height, height as u8, previous_hash)],
+                        encoded_block_bytes: vec![20],
+                        encoded_bytes: 20,
+                        endpoint: format!("source-{height}"),
+                    },
+                    Arc::clone(&permits),
+                )
+                .await,
+            );
+        }
+        let mut assembler = OrderedBlockAssembler::with_limits(20, 22, 100, 1).unwrap();
+        let target = AtomicU64::new(1);
+        let (sender, _receiver) = mpsc::channel(2);
+
+        let error = LightClient::flush_canonical_stripe_chunks(
+            &mut buffered,
+            &mut assembler,
+            &target,
+            &sender,
+        )
+        .await
+        .expect_err("disconnected striped chain");
+        assert!(error.to_string().contains("disconnected at height 21"));
+    }
+
+    #[test]
+    fn failover_inherits_transport_and_keeps_its_own_spki_pin() {
+        let primary_pin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let alternate_pin = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+        let config = LightClientConfig::with_socks5(
+            "https://primary.example:443",
+            "socks5://127.0.0.1:9050",
+        )
+        .with_spki_pin(primary_pin)
+        .with_failover_endpoint(
+            LightClientEndpoint::new("https://alternate.example:443").with_spki_pin(alternate_pin),
+        );
+        let client = LightClient::with_config(config);
+        let alternate = client.candidate_client(1).expect("alternate client");
+
+        assert_eq!(alternate.config.transport, TransportMode::Socks5);
+        assert_eq!(
+            alternate.config.socks5_url.as_deref(),
+            Some("socks5://127.0.0.1:9050")
+        );
+        assert_eq!(
+            alternate.config.tls.spki_pin.as_deref(),
+            Some(alternate_pin)
+        );
+        assert!(alternate.config.failover_endpoints.is_empty());
+    }
+
+    #[test]
+    fn failover_candidates_retain_private_transport_selection() {
+        for transport in [
+            TransportMode::Tor,
+            TransportMode::I2p,
+            TransportMode::Socks5,
+        ] {
+            let config = LightClientConfig {
+                transport,
+                socks5_url: (transport == TransportMode::Socks5)
+                    .then(|| "socks5://127.0.0.1:9050".to_string()),
+                allow_direct_fallback: false,
+                ..LightClientConfig::default()
+            }
+            .with_failover_endpoint(LightClientEndpoint::new("https://alternate.example:443"));
+            let client = LightClient::with_config(config);
+            let alternate = client.candidate_client(1).expect("alternate client");
+
+            assert_eq!(alternate.config.transport, transport);
+            assert_eq!(alternate.config.socks5_url, client.config.socks5_url);
+            assert!(!alternate.config.allow_direct_fallback);
+        }
     }
 
     #[test]
@@ -2339,6 +5957,209 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn global_transport_initialization_is_single_flight() {
+        let _test_guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        clear_desired_transport_config();
+        let state = Arc::new(GlobalTransportState {
+            manager: Arc::new(StdRwLock::new(None)),
+            retired: Arc::new(StdRwLock::new(Vec::new())),
+            initialization: Arc::new(Mutex::new(())),
+            generation: AtomicU64::new(0),
+            shutdown_generation: AtomicU64::new(u64::MAX),
+        });
+        let config = NetTransportConfig {
+            mode: NetTransportMode::Direct,
+            ..NetTransportConfig::default()
+        };
+
+        let first_state = Arc::clone(&state);
+        let first_config = config.clone();
+        let second_state = Arc::clone(&state);
+        let (first, second) = tokio::join!(
+            async move { first_state.get_or_init(first_config).await },
+            async move { second_state.get_or_init(config).await },
+        );
+        let first = first.expect("first transport initialization");
+        let second = second.expect("second transport initialization");
+
+        assert!(Arc::ptr_eq(&first, &second));
+        state.shutdown().await;
+        clear_desired_transport_config();
+    }
+
+    #[cfg(any(not(feature = "embedded-tor"), not(feature = "embedded-i2p")))]
+    #[tokio::test]
+    async fn unavailable_embedded_transports_preserve_selection_and_do_not_connect() {
+        let _test_guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        shutdown_transport().await;
+        select_transport(TransportMode::Direct, None).unwrap();
+        let selected = desired_transport_config();
+
+        for (mode, available, label) in [
+            (TransportMode::Tor, cfg!(feature = "embedded-tor"), "Tor"),
+            (TransportMode::I2p, cfg!(feature = "embedded-i2p"), "I2P"),
+        ] {
+            if available {
+                continue;
+            }
+            assert!(select_transport(mode, None)
+                .unwrap_err()
+                .to_string()
+                .contains(label));
+            assert_eq!(desired_transport_config(), selected);
+            assert!(bootstrap_transport(mode, None)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(label));
+            assert_eq!(desired_transport_config(), selected);
+
+            let client = LightClient::with_config(LightClientConfig {
+                transport: mode,
+                // Even a caller's fallback setting cannot turn an unavailable
+                // privacy feature into a direct request.
+                allow_direct_fallback: true,
+                retry: RetryConfig {
+                    initial_backoff: Duration::from_secs(60),
+                    ..RetryConfig::default()
+                },
+                ..LightClientConfig::default()
+            });
+            let error = tokio::time::timeout(Duration::from_secs(1), client.connect())
+                .await
+                .expect("unsupported mode must fail before retries")
+                .unwrap_err();
+            assert!(error.to_string().contains(label));
+            assert!(!client.is_connected());
+        }
+        assert!(GLOBAL_TRANSPORT.clone().get().await.is_none());
+        shutdown_transport().await;
+    }
+
+    #[cfg(not(feature = "embedded-tor"))]
+    #[tokio::test]
+    async fn unavailable_tor_reports_error_and_rejects_bridge_configuration() {
+        assert!(matches!(
+            tor_status().await,
+            Some(pirate_net::TorStatus::Error(_))
+        ));
+        assert!(rotate_tor_exit()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Tor"));
+        assert!(
+            set_tor_bridge_settings(true, false, "snowflake".into(), vec![], None,)
+                .unwrap_err()
+                .to_string()
+                .contains("Tor")
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_background_probe_cannot_reselect_an_old_transport() {
+        let _test_guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        clear_desired_transport_config();
+        let state = Arc::new(GlobalTransportState {
+            manager: Arc::new(StdRwLock::new(None)),
+            retired: Arc::new(StdRwLock::new(Vec::new())),
+            initialization: Arc::new(Mutex::new(())),
+            generation: AtomicU64::new(0),
+            shutdown_generation: AtomicU64::new(u64::MAX),
+        });
+        let direct = NetTransportConfig {
+            mode: NetTransportMode::Direct,
+            ..NetTransportConfig::default()
+        };
+        state
+            .clone()
+            .get_or_init(direct.clone())
+            .await
+            .expect("direct transport");
+
+        select_transport(
+            TransportMode::Socks5,
+            Some("socks5h://127.0.0.1:9050".into()),
+        )
+        .unwrap();
+        assert!(state.clone().get_matching(direct.clone()).await.is_none());
+        assert!(matches!(
+            state.clone().get_or_init(direct).await,
+            Err(Error::Cancelled)
+        ));
+
+        state.shutdown().await;
+        clear_desired_transport_config();
+    }
+
+    #[cfg(feature = "embedded-tor")]
+    #[tokio::test]
+    async fn queued_tor_bootstrap_cannot_replace_newer_direct_selection() {
+        let _test_guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        shutdown_transport().await;
+
+        select_transport(TransportMode::Tor, None).unwrap();
+        let (release, queued) = tokio::sync::oneshot::channel::<()>();
+        let delayed = tokio::spawn(async move {
+            queued.await.unwrap();
+            bootstrap_transport(TransportMode::Tor, None).await
+        });
+
+        select_transport(TransportMode::Direct, None).unwrap();
+        release.send(()).unwrap();
+        assert!(matches!(delayed.await.unwrap(), Err(Error::Cancelled)));
+
+        let direct = build_transport_config_from_mode(TransportMode::Direct, None).unwrap();
+        assert_eq!(desired_transport_config(), Some(direct.clone()));
+        let manager = GLOBAL_TRANSPORT
+            .clone()
+            .get_or_init(direct.clone())
+            .await
+            .unwrap();
+        assert!(manager.matches_config(&direct));
+        shutdown_transport().await;
+    }
+
+    #[tokio::test]
+    async fn in_flight_manager_update_rechecks_transport_selection() {
+        let _test_guard = TRANSPORT_STATE_TEST_LOCK.lock().await;
+        clear_desired_transport_config();
+        let state = Arc::new(GlobalTransportState {
+            manager: Arc::new(StdRwLock::new(None)),
+            retired: Arc::new(StdRwLock::new(Vec::new())),
+            initialization: Arc::new(Mutex::new(())),
+            generation: AtomicU64::new(0),
+            shutdown_generation: AtomicU64::new(u64::MAX),
+        });
+        let direct = build_transport_config_from_mode(TransportMode::Direct, None).unwrap();
+        select_transport(TransportMode::Direct, None).unwrap();
+        state.clone().get_or_init(direct.clone()).await.unwrap();
+
+        let held_update = state.initialization.clone().lock_owned().await;
+        let updating = tokio::spawn({
+            let state = state.clone();
+            let direct = direct.clone();
+            async move { state.get_or_init(direct).await }
+        });
+        tokio::pin!(updating);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut updating)
+                .await
+                .is_err()
+        );
+
+        select_transport(
+            TransportMode::Socks5,
+            Some("socks5h://127.0.0.1:9050".into()),
+        )
+        .unwrap();
+        drop(held_update);
+        assert!(matches!(updating.await.unwrap(), Err(Error::Cancelled)));
+        state.shutdown().await;
+        clear_desired_transport_config();
+    }
+
+    #[tokio::test]
     async fn test_get_block_range_empty() {
         let client = LightClient::new(DEFAULT_LIGHTD_URL.to_string());
         // Empty range should return empty vec without connecting
@@ -2354,6 +6175,150 @@ mod tests {
 #[cfg(all(test, feature = "live_lightd"))]
 mod integration_tests {
     use super::*;
+    use crate::intake::{
+        AdaptiveDurableSegmentController, DurableSegmentObservation, DEFAULT_DURABLE_SEGMENT_BLOCKS,
+    };
+
+    #[derive(Clone, Copy)]
+    enum SegmentBenchmarkStrategy {
+        Fixed,
+        Adaptive,
+    }
+
+    impl SegmentBenchmarkStrategy {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Fixed => "fixed 1024",
+                Self::Adaptive => "adaptive",
+            }
+        }
+    }
+
+    async fn drain_segment_benchmark(
+        client: &LightClient,
+        start: u32,
+        end: u32,
+        strategy: SegmentBenchmarkStrategy,
+    ) -> Result<(u64, u64)> {
+        const MAX_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+        let target = Arc::new(AtomicU64::new(DEFAULT_DURABLE_SEGMENT_BLOCKS));
+        let mut controller = AdaptiveDurableSegmentController::new(MAX_SEGMENT_BYTES);
+        let mut receiver = match strategy {
+            SegmentBenchmarkStrategy::Fixed => client.compact_block_segment_stream(
+                start..end,
+                MAX_SEGMENT_BYTES,
+                DEFAULT_DURABLE_SEGMENT_BLOCKS,
+                1,
+                None,
+            ),
+            SegmentBenchmarkStrategy::Adaptive => client.compact_block_adaptive_segment_stream(
+                start..end,
+                MAX_SEGMENT_BYTES,
+                Arc::clone(&target),
+                1,
+                None,
+            ),
+        };
+        let mut expected = u64::from(start);
+        let mut chunks = 0u64;
+        while let Some(chunk) = {
+            let wait_started = Instant::now();
+            let chunk = receiver.recv().await.transpose()?;
+            let network_wait = wait_started.elapsed();
+            if let (SegmentBenchmarkStrategy::Adaptive, Some(chunk)) = (strategy, chunk.as_ref()) {
+                let chunk_end = chunk.end_height().unwrap_or(expected);
+                let next = controller.observe(DurableSegmentObservation {
+                    blocks: chunk.blocks.len() as u64,
+                    encoded_bytes: chunk.encoded_bytes,
+                    network_wait,
+                    cache_write: Duration::from_millis(20),
+                    queued_bytes: 0,
+                    high_water_bytes: MAX_SEGMENT_BYTES,
+                    stream_tail: chunk_end.saturating_add(1) == u64::from(end),
+                });
+                target.store(next, Ordering::Release);
+            }
+            chunk
+        } {
+            for block in &chunk.blocks {
+                if block.height != expected {
+                    return Err(Error::Sync(format!(
+                        "segment stream expected {}, received {}",
+                        expected, block.height
+                    )));
+                }
+                expected = expected.saturating_add(1);
+            }
+            chunks = chunks.saturating_add(1);
+        }
+        if expected != u64::from(end) {
+            return Err(Error::Sync(format!(
+                "segment stream ended at {}, expected {}",
+                expected, end
+            )));
+        }
+        Ok((chunks, controller.target_blocks()))
+    }
+
+    #[tokio::test]
+    #[ignore = "manual live durable-segment benchmark"]
+    async fn benchmark_live_adaptive_durable_segments() {
+        let endpoint = std::env::var("PIRATE_SEGMENT_BENCH_ENDPOINT")
+            .unwrap_or_else(|_| DEFAULT_LIGHTD_URL.to_string());
+        let start = std::env::var("PIRATE_SEGMENT_BENCH_START")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(4_000_000);
+        let blocks = std::env::var("PIRATE_SEGMENT_BENCH_BLOCKS")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(4_000);
+        let runs = std::env::var("PIRATE_SEGMENT_BENCH_RUNS")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(4)
+            .max(1);
+        let end = start.checked_add(blocks).expect("benchmark range");
+        let client = LightClient::with_config(LightClientConfig::direct(&endpoint));
+        client.connect().await.expect("benchmark connection");
+
+        let strategies = [
+            SegmentBenchmarkStrategy::Fixed,
+            SegmentBenchmarkStrategy::Adaptive,
+        ];
+        let mut totals = [Duration::ZERO; 2];
+        for run in 0..runs as usize {
+            for offset in 0..strategies.len() {
+                let index = (run + offset) % strategies.len();
+                let strategy = strategies[index];
+                let started = Instant::now();
+                let (chunks, final_target) = drain_segment_benchmark(&client, start, end, strategy)
+                    .await
+                    .expect("durable segment benchmark");
+                let elapsed = started.elapsed();
+                totals[index] += elapsed;
+                println!(
+                    "durable segment run {}/{}: {:<10} {:.3}s, {:.1} blocks/s, chunks={}, final_target={}",
+                    run + 1,
+                    runs,
+                    strategy.name(),
+                    elapsed.as_secs_f64(),
+                    f64::from(blocks) / elapsed.as_secs_f64(),
+                    chunks,
+                    final_target
+                );
+            }
+        }
+        for (index, strategy) in strategies.into_iter().enumerate() {
+            let average = totals[index] / runs;
+            println!(
+                "durable segment average: {:<10} {:.3}s, {:.1} blocks/s",
+                strategy.name(),
+                average.as_secs_f64(),
+                f64::from(blocks) / average.as_secs_f64()
+            );
+        }
+    }
 
     /// Test against live lightwalletd endpoint
     /// Run with: cargo test --features live_lightd -- --ignored
@@ -2374,6 +6339,154 @@ mod integration_tests {
         assert!(height > 1_000_000, "Block height {} seems too low", height);
 
         println!("Latest block height: {}", height);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires live network connection"]
+    async fn test_live_mainnet_endpoint_pool() {
+        let config = LightClientConfig::direct(DEFAULT_LIGHTD_URL).with_pirate_mainnet_auto_pool();
+        let client = LightClient::with_config(config);
+        client
+            .candidate_client(0)
+            .expect("primary endpoint")
+            .connect_single_endpoint()
+            .await
+            .expect("connect primary endpoint and initialize transport");
+        let health = client.probe_endpoints().await;
+        for endpoint in &health {
+            println!(
+                "{}: healthy={}, tip={:?}, reason={:?}",
+                endpoint.endpoint, endpoint.healthy, endpoint.tip_height, endpoint.reason
+            );
+        }
+        let healthy_count = health.iter().filter(|endpoint| endpoint.healthy).count();
+        assert!(
+            healthy_count >= 2,
+            "automatic historical sync requires at least two canonical endpoints"
+        );
+
+        let tip = health
+            .iter()
+            .filter(|endpoint| endpoint.healthy)
+            .filter_map(|endpoint| endpoint.tip_height)
+            .max()
+            .expect("healthy endpoint tip");
+        let start = u32::try_from(tip.saturating_sub(2_048)).expect("mainnet height fits u32");
+        let end = u32::try_from(tip.saturating_sub(128)).expect("mainnet height fits u32");
+        let mut chunks = client.compact_block_segment_stream(
+            start..end,
+            HISTORICAL_STRIPE_HANDOFF_BYTES,
+            HISTORICAL_STRIPE_BLOCKS,
+            HISTORICAL_STRIPE_MAX_SOURCES,
+            None,
+        );
+        let mut next_height = u64::from(start);
+        let mut source_endpoints = std::collections::BTreeSet::new();
+        while let Some(chunk) = chunks.recv().await {
+            let chunk = chunk.expect("historical pool stream");
+            assert_eq!(chunk.start_height(), Some(next_height));
+            next_height = chunk.end_height().expect("non-empty chunk") + 1;
+            source_endpoints.insert(chunk.endpoint);
+        }
+        assert_eq!(next_height, u64::from(end));
+        assert!(
+            source_endpoints.len() >= 2,
+            "historical stream should use at least two validated endpoints; got {source_endpoints:?}"
+        );
+        println!("historical stream sources: {source_endpoints:?}");
+        shutdown_transport().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires live network connection"]
+    async fn test_live_mainnet_subtree_root_capability_routing() {
+        let config = LightClientConfig::direct(DEFAULT_LIGHTD_URL).with_pirate_mainnet_auto_pool();
+        let client = LightClient::with_config(config);
+        client
+            .candidate_client(0)
+            .expect("primary endpoint")
+            .connect_single_endpoint()
+            .await
+            .expect("connect primary endpoint and initialize transport");
+
+        let health = client.probe_endpoints().await;
+        assert!(
+            health.iter().any(|endpoint| endpoint.healthy),
+            "automatic endpoint pool has no canonical member"
+        );
+        let roots = client
+            .get_subtree_roots(0, ShieldedProtocol::Sapling, 1)
+            .await
+            .expect("a validated endpoint should provide Sapling subtree roots");
+        assert_eq!(roots.len(), 1);
+
+        let capable = MAINNET_AUTO_LIGHTD_URLS
+            .iter()
+            .filter(|endpoint| {
+                client.subtree_root_capability(endpoint, ShieldedProtocol::Sapling)
+                    == Some(SubtreeRootCapability::Available)
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        assert!(
+            !capable.is_empty(),
+            "successful subtree-root endpoint was not cached"
+        );
+        println!("Sapling subtree-root endpoints: {capable:?}");
+        shutdown_transport().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires live network connection"]
+    async fn test_live_cryptoforge2_subtree_roots() {
+        let client = LightClient::with_config(LightClientConfig::direct(
+            "https://lightwalletd2.cryptoforge.cc:443",
+        ));
+        client.connect().await.expect("connect CryptoForge2");
+
+        let roots = client
+            .get_subtree_roots(0, ShieldedProtocol::Sapling, 1)
+            .await
+            .expect("CryptoForge2 should provide Sapling subtree roots");
+        assert_eq!(roots.len(), 1);
+        shutdown_transport().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires live network connection"]
+    async fn test_live_stale_pool_tip_refreshes_before_tail_fetch() {
+        let config = LightClientConfig::direct(DEFAULT_LIGHTD_URL).with_pirate_mainnet_auto_pool();
+        let client = LightClient::with_config(config);
+        client
+            .candidate_client(0)
+            .expect("primary endpoint")
+            .connect_single_endpoint()
+            .await
+            .expect("connect primary endpoint and initialize transport");
+        let health = client.probe_endpoints().await;
+        let highest_tip = health
+            .iter()
+            .filter(|endpoint| endpoint.healthy)
+            .filter_map(|endpoint| endpoint.tip_height)
+            .max()
+            .expect("healthy canonical endpoint tip");
+
+        {
+            let mut state = client.endpoint_pool.write().await;
+            let healthy_indices = state.healthy_indices.clone();
+            for index in healthy_indices {
+                state.tips.insert(index, highest_tip.saturating_sub(1));
+            }
+        }
+        assert!(!client.candidate_order(highest_tip).await.is_empty());
+
+        let state = client.endpoint_pool.read().await;
+        assert!(state
+            .healthy_indices
+            .iter()
+            .any(|index| state.tips.get(index).is_some_and(|tip| *tip >= highest_tip)));
+        drop(state);
+        shutdown_transport().await;
     }
 
     /// Test streaming compact blocks from live server

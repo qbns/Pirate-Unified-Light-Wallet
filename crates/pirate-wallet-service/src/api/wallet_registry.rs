@@ -18,9 +18,9 @@ fn load_wallet_registry(db: &Database) -> Result<(Vec<WalletMeta>, Option<Wallet
             birthday_height: row.get::<_, i64>(4)? as u32,
             network_type: row.get(5)?,
             endpoint: row.get(6)?,
-            overwinter_height: row.get(7)?,
-            sapling_height: row.get(8)?,
-            orchard_height: row.get(9)?,
+            overwinter_height: row.get::<_, Option<i64>>(7)?.map(|h| h as u32),
+            sapling_height: row.get::<_, Option<i64>>(8)?.map(|h| h as u32),
+            orchard_height: row.get::<_, Option<i64>>(9)?.map(|h| h as u32),
         })
     })?;
     for row in rows {
@@ -84,9 +84,9 @@ pub(super) fn persist_wallet_meta(db: &Database, meta: &WalletMeta) -> Result<()
             meta.birthday_height as i64,
             meta.network_type,
             meta.endpoint,
-            meta.overwinter_height,
-            meta.sapling_height,
-            meta.orchard_height,
+            meta.overwinter_height.map(|h| h as i64),
+            meta.sapling_height.map(|h| h as i64),
+            meta.orchard_height.map(|h| h as i64),
         ],
     )?;
     Ok(())
@@ -356,8 +356,10 @@ pub(super) fn delete_wallet(wallet_id: WalletId) -> Result<()> {
         delete_wallet_meta(&registry_db, &wallet_id)?;
         let endpoint_key = format!("lightd_endpoint_{}", wallet_id);
         let pin_key = format!("lightd_tls_pin_{}", wallet_id);
+        let failover_key = format!("lightd_failover_endpoints_{}", wallet_id);
         set_registry_setting(&registry_db, &endpoint_key, None)?;
         set_registry_setting(&registry_db, &pin_key, None)?;
+        set_registry_setting(&registry_db, &failover_key, None)?;
 
         if ACTIVE_WALLET.read().as_ref() == Some(&wallet_id) {
             let next_active = wallets.first().map(|w| w.id.clone());
@@ -370,14 +372,8 @@ pub(super) fn delete_wallet(wallet_id: WalletId) -> Result<()> {
     }
 
     sync_control::clear_wallet_sync_state(&wallet_id);
-    encrypted_db::invalidate_wallet_db_cache_for(&wallet_id);
-
     endpoint::remove_cached_lightd_endpoint(&wallet_id);
-
-    let db_path = wallet_db_path_for(&wallet_id)?;
-    let _ = fs::remove_file(db_path);
-    let _ = fs::remove_file(wallet_db_salt_path(&wallet_id)?);
-    let _ = fs::remove_file(wallet_db_key_path(&wallet_id)?);
+    encrypted_db::remove_wallet_storage_artifacts(&wallet_id);
 
     if wallets.is_empty() {
         *ACTIVE_WALLET.write() = None;

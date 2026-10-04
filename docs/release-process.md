@@ -1,6 +1,6 @@
 # Release Process
 
-This document describes the release process for Pirate Unified Wallet as it is implemented in this repository.
+This document describes the release process for Stashi Wallet as it is implemented in this repository.
 
 Release inputs
 --------------
@@ -174,40 +174,40 @@ Artifact naming
 Current script outputs are:
 
 - Windows
-  - `pirate-unified-wallet-windows-installer.exe`
-  - `pirate-unified-wallet-windows-installer-unsigned.exe`
-  - `pirate-unified-wallet-windows-portable.zip`
-  - `pirate-unified-wallet-windows-portable-unsigned.zip`
+  - `stashi-wallet-windows-installer.exe`
+  - `stashi-wallet-windows-installer-unsigned.exe`
+  - `stashi-wallet-windows-portable.zip`
+  - `stashi-wallet-windows-portable-unsigned.zip`
 - Linux
-  - `pirate-unified-wallet-linux-x86_64.AppImage`
-  - `pirate-unified-wallet.flatpak`
-  - `pirate-unified-wallet-amd64.deb`
+  - `stashi-wallet-linux-x86_64.AppImage`
+  - `stashi-wallet.flatpak`
+  - `stashi-wallet-amd64.deb`
 - macOS
-  - `pirate-unified-wallet-macos.dmg`
-  - `pirate-unified-wallet-macos-unsigned.dmg`
+  - `stashi-wallet-macos.dmg`
+  - `stashi-wallet-macos-unsigned.dmg`
 - Android
   - split APK outputs named by ABI
   - signed and unsigned variants
-  - `pirate-unified-wallet-android.aab`
-  - `pirate-unified-wallet-android-unsigned.aab`
+  - `stashi-wallet-android.aab`
+  - `stashi-wallet-android-unsigned.aab`
 - iOS
-  - `pirate-unified-wallet-ios.ipa`
-  - `pirate-unified-wallet-ios-unsigned.ipa`
+  - `stashi-wallet-ios.ipa`
+  - `stashi-wallet-ios-unsigned.ipa`
 - Backend
-  - `piratewallet-cli`
-  - `piratewallet-cli.exe`
-  - `pirate-qortal-cli`
-  - `pirate-qortal-cli.exe`
+  - `stashiwallet-cli`
+  - `stashiwallet-cli.exe`
+  - `stashi-qortal-cli`
+  - `stashi-qortal-cli.exe`
   - `librust-linux-x86_64.so`
   - `librust-linux-aarch64.so`
   - `librust-windows-x86_64.dll`
   - `librust-macos-x86_64.dylib`
   - `librust-macos-aarch64.dylib`
-  - `libpirate_ffi_native.a`
-  - `libpirate_ffi_native.so`
-  - `pirate_ffi_native.dll`
-  - `pirate_wallet_service.h`
-  - `PirateWalletNative.xcframework.zip`
+  - `libstashi_ffi_native.a`
+  - `libstashi_ffi_native.so`
+  - `stashi_ffi_native.dll`
+  - `stashi_wallet_service.h`
+  - `StashiWalletNative.xcframework.zip`
   - Android SDK `.aar`
   - Android SDK Maven repo zip
   - Android SDK package zip
@@ -225,15 +225,15 @@ Top-level release assets are:
 - signed Android split APKs for direct installation
 - signed iOS IPA when available
 - `PirateWalletNative.xcframework.zip` and `PirateWalletSDK-Package.swift` only when the iOS SDK changes, because Swift Package Manager binary targets need a direct release URL
-- `pirate-unified-wallet-release-metadata.zip`
-- `pirate-unified-wallet-developer-artifacts.zip` when developer artifacts were produced
+- `stashi-wallet-release-metadata.zip`
+- `stashi-wallet-developer-artifacts.zip` when developer artifacts were produced
 
-`pirate-unified-wallet-release-metadata.zip` contains:
+`stashi-wallet-release-metadata.zip` contains:
 
 - `checksums/` with `.sha256` files for every top-level release asset
 - `raw/` with the original checksums, detached signatures, SBOMs, provenance files, verification notes, and optional VirusTotal reports from the package jobs
 
-`pirate-unified-wallet-developer-artifacts.zip` contains grouped folders for CLI tools, native FFI libraries, SDK packages, store/test mobile builds, and unsigned desktop test builds. These are intentionally not top-level user downloads.
+`stashi-wallet-developer-artifacts.zip` contains grouped folders for CLI tools, native FFI libraries, SDK packages, store/test mobile builds, and unsigned desktop test builds. These are intentionally not top-level user downloads.
 
 Checksums, SBOMs, and provenance
 --------------------------------
@@ -245,13 +245,13 @@ scripts/generate-sbom.sh dist/sbom
 scripts/generate-provenance.sh <artifact> dist/provenance
 ```
 
-Each published release should include readable checksum data for the distributed artifacts. The Verify Build screen and desktop updater depend on that, and both support checksums inside `pirate-unified-wallet-release-metadata.zip`.
+Each published release should include readable checksum data for the distributed artifacts. The Verify Build screen and desktop updater depend on that, and both support checksums inside `stashi-wallet-release-metadata.zip`.
 
 Release publication checklist
 -----------------------------
 
 - artifacts built from committed sources
-- checksums published in `pirate-unified-wallet-release-metadata.zip`
+- checksums published in `stashi-wallet-release-metadata.zip`
 - release notes prepared
 - signed artifacts used where intended
 - unsigned artifacts retained where deterministic verification is needed

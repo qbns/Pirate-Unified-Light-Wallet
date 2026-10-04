@@ -1,7 +1,7 @@
 //! Pirate Chain wallet core
 //!
-//! This crate implements the Sapling wallet engine including key derivation,
-//! note management, transaction building, and memo handling.
+//! This crate implements the Sapling and Ironwood wallet engine, including key
+//! derivation, note management, transaction building, and memo handling.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -25,7 +25,9 @@ pub mod transaction;
 pub mod wallet;
 
 pub use address::{parse_sapling_address, AddressManager, SaplingAddress};
-pub use change_policy::sapling_internal_change_active;
+pub use change_policy::{
+    sapling_internal_change_active, sapling_internal_change_active_with_resolved_height,
+};
 pub use diversifier::{
     AddressUsage, DiversifierIndex, DiversifierRotationService, DiversifierState, RotationPolicy,
     DEFAULT_GAP_LIMIT, MAX_DIVERSIFIER_INDEX,
@@ -37,8 +39,9 @@ pub use fees::{
 };
 pub use memo::{Memo, MAX_MEMO_LENGTH, MEMO_WARNING_LENGTH};
 pub use mnemonic::{inspect_mnemonic, MnemonicInspection, MnemonicLanguage};
-pub use network::PirateNetwork;
-pub use params::{orchard_params, sapling_params, sapling_prover};
+pub use params::{initialize_sapling_parameters, ironwood_params, try_sapling_prover};
+#[cfg(feature = "embedded-sapling-params")]
+pub use params::{sapling_params, sapling_prover};
 pub use qortal_p2sh::{
     build_p2sh_script_sig, build_qortal_p2sh_funding_transaction,
     build_qortal_p2sh_redeem_transaction, build_script_pubkey, QortalP2shFundingPlan,
@@ -50,5 +53,6 @@ pub use shielded_builder::{
     SignedShieldedTransaction,
 };
 pub use transaction::{
-    PendingTransaction, SignedTransaction, TransactionBuilder, TransactionOutput,
+    read_pirate_transaction, PendingTransaction, PirateNetwork, SignedTransaction,
+    TransactionBuilder, TransactionOutput,
 };

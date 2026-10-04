@@ -4,7 +4,7 @@
 
 use crate::fees::{apply_dust_policy_add_to_fee, FeeCalculator, CHANGE_DUST_THRESHOLD};
 use crate::keys::{ExtendedSpendingKey, PaymentAddress};
-use crate::params::sapling_prover;
+use crate::params::try_sapling_prover;
 use crate::selection::{NoteSelector, SelectableNote, SelectionStrategy};
 use crate::{Error, Memo, Result};
 use pirate_params::{Network, NetworkType};
@@ -13,13 +13,124 @@ use incrementalmerkletree::MerklePath;
 use sapling::{Anchor as SaplingAnchor, Node as SaplingNode, NOTE_COMMITMENT_TREE_DEPTH};
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder as TxBuilder},
-    TxId,
+    Transaction, TxId,
 };
-use zcash_proofs::prover::LocalTxProver;
-use zcash_protocol::{consensus::BlockHeight, memo::MemoBytes, value::Zatoshis as Amount};
+use zcash_protocol::{
+    consensus::{
+        BlockHeight, BranchId, NetworkType as ConsensusNetworkType, NetworkUpgrade, Parameters,
+    },
+    memo::MemoBytes,
+    value::Zatoshis as Amount,
+};
 use zcash_transparent::builder::TransparentSigningSet;
 
-use crate::network::PirateNetwork;
+/// Pirate Chain network parameters
+#[derive(Clone, Debug)]
+pub struct PirateNetwork {
+    network: Network,
+    ironwood_activation_height: Option<u32>,
+}
+
+impl PirateNetwork {
+    /// Create parameters for the given network.
+    pub fn new(network_type: NetworkType) -> Self {
+        let network = Network::from_type(network_type);
+        Self {
+            ironwood_activation_height: network.ironwood_activation_height,
+            network,
+        }
+    }
+
+    /// Create parameters with a chain-derived Ironwood activation height.
+    ///
+    /// Fixed-height networks retain their configured activation height. This
+    /// override is used for mainnet after resolving its timestamp transition.
+    pub fn with_ironwood_activation_height(
+        network_type: NetworkType,
+        resolved_activation_height: Option<u32>,
+    ) -> Self {
+        let network = Network::from_type(network_type);
+        Self {
+            ironwood_activation_height: network
+                .ironwood_activation_height
+                .or(resolved_activation_height),
+            network,
+        }
+    }
+
+    /// Mainnet parameters.
+    pub fn mainnet() -> Self {
+        Self::new(NetworkType::Mainnet)
+    }
+
+    /// Create parameters from a custom network configuration.
+    pub fn from_network(network: Network) -> Self {
+        Self {
+            ironwood_activation_height: network.ironwood_activation_height,
+            network,
+        }
+    }
+
+    /// Get the underlying network configuration.
+    pub fn network(&self) -> &Network {
+        &self.network
+    }
+
+    /// Get the network type.
+    pub fn network_type(&self) -> NetworkType {
+        self.network.network_type
+    }
+
+    /// Get the Ironwood activation height if configured.
+    pub fn ironwood_activation_height(&self) -> Option<u32> {
+        self.ironwood_activation_height
+    }
+
+    /// Check if Ironwood is activated at the given block height.
+    pub fn is_ironwood_active(&self, height: u32) -> bool {
+        self.ironwood_activation_height
+            .is_some_and(|activation_height| height >= activation_height)
+    }
+}
+
+impl Default for PirateNetwork {
+    fn default() -> Self {
+        Self::mainnet()
+    }
+}
+
+impl Parameters for PirateNetwork {
+    fn network_type(&self) -> ConsensusNetworkType {
+        match self.network.network_type {
+            NetworkType::Mainnet => ConsensusNetworkType::Main,
+            NetworkType::Testnet => ConsensusNetworkType::Test,
+            NetworkType::Regtest => ConsensusNetworkType::Regtest,
+        }
+    }
+
+    fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
+        match nu {
+            NetworkUpgrade::Overwinter => Some(BlockHeight::from_u32(
+                self.network.overwinter_activation_height,
+            )),
+            NetworkUpgrade::Sapling => Some(BlockHeight::from_u32(
+                self.network.sapling_activation_height,
+            )),
+            NetworkUpgrade::Nu6_3 => self.ironwood_activation_height.map(BlockHeight::from_u32),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+}
+
+/// Parse a Pirate transaction across the legacy Sapling and Ironwood formats.
+///
+/// Transaction v5 and v6 encode their branch ID in the transaction header. The
+/// supplied branch ID is only used by legacy transaction formats, for which
+/// Pirate's active shielded branch is Sapling.
+pub fn read_pirate_transaction(raw_tx_bytes: &[u8]) -> std::io::Result<Transaction> {
+    Transaction::read(raw_tx_bytes, BranchId::Sapling)
+}
 
 /// Transaction output (Sapling-only for now)
 #[derive(Debug, Clone)]
@@ -80,10 +191,21 @@ impl TransactionBuilder {
 
     /// Create a transaction builder for the given network.
     pub fn with_network(network_type: NetworkType) -> Self {
+        Self::with_network_and_ironwood_activation_height(network_type, None)
+    }
+
+    /// Create a transaction builder with a resolved Ironwood activation height.
+    pub fn with_network_and_ironwood_activation_height(
+        network_type: NetworkType,
+        ironwood_activation_height: Option<u32>,
+    ) -> Self {
         Self {
             outputs: Vec::new(),
             fee_override: None,
-            network: PirateNetwork::new(network_type),
+            network: PirateNetwork::with_ironwood_activation_height(
+                network_type,
+                ironwood_activation_height,
+            ),
         }
     }
 
@@ -231,7 +353,7 @@ impl TransactionBuilder {
         let pending_outputs = self.outputs.clone();
 
         // Create prover from cached Sapling parameters (loaded once per process)
-        let prover: LocalTxProver = sapling_prover();
+        let prover = try_sapling_prover()?;
 
         let sapling_anchor = selection
             .notes
@@ -257,11 +379,13 @@ impl TransactionBuilder {
             BuildConfig::Standard {
                 sapling_anchor: Some(sapling_anchor),
                 orchard_anchor: None,
+                ironwood_anchor: None,
+                orchard_bundle_type: orchard::builder::BundleType::DEFAULT,
+                ironwood_bundle_type: orchard::builder::BundleType::DEFAULT,
             },
         );
 
-        let use_sapling_internal_change =
-            crate::sapling_internal_change_active(self.network.network(), u64::from(target_height));
+        let use_sapling_internal_change = self.network.is_ironwood_active(target_height);
         let mut first_legacy_sapling_change: Option<sapling::PaymentAddress> = None;
 
         // Add Sapling spends with witness data
@@ -350,8 +474,8 @@ impl TransactionBuilder {
                 &sapling_extsks,
                 &orchard_saks,
                 rng,
-                &prover,
-                &prover,
+                prover,
+                prover,
                 &fee_rule,
             )
             .map_err(|e| {
@@ -386,11 +510,92 @@ impl Default for TransactionBuilder {
 mod tests {
     use super::*;
     use crate::selection::SelectableNote;
+    use pirate_params::network::TESTNET_IRONWOOD_ACTIVATION_HEIGHT;
+    use zcash_primitives::transaction::{Authorized, TransactionData, TxVersion};
 
     #[test]
     fn test_builder_creation() {
         let builder = TransactionBuilder::new();
         assert_eq!(builder.outputs.len(), 0);
+    }
+
+    #[test]
+    fn testnet_switches_directly_from_sapling_to_ironwood() {
+        let network = PirateNetwork::new(NetworkType::Testnet);
+
+        assert_eq!(
+            BranchId::for_height(
+                &network,
+                BlockHeight::from_u32(TESTNET_IRONWOOD_ACTIVATION_HEIGHT - 1)
+            ),
+            BranchId::Sapling
+        );
+        assert_eq!(
+            BranchId::for_height(
+                &network,
+                BlockHeight::from_u32(TESTNET_IRONWOOD_ACTIVATION_HEIGHT)
+            ),
+            BranchId::Nu6_3
+        );
+        assert_eq!(
+            TxVersion::suggested_for_branch(BranchId::Nu6_3),
+            TxVersion::V6
+        );
+    }
+
+    #[test]
+    fn regtest_switches_from_sapling_to_ironwood_at_configured_height() {
+        let network = PirateNetwork::new(NetworkType::Regtest);
+
+        assert_eq!(
+            BranchId::for_height(&network, BlockHeight::from_u32(199)),
+            BranchId::Sapling
+        );
+        assert_eq!(
+            BranchId::for_height(&network, BlockHeight::from_u32(200)),
+            BranchId::Nu6_3
+        );
+    }
+
+    #[test]
+    fn resolved_mainnet_height_selects_the_ironwood_branch() {
+        let activation_height = 4_200_060;
+        let network = PirateNetwork::with_ironwood_activation_height(
+            NetworkType::Mainnet,
+            Some(activation_height),
+        );
+
+        assert_eq!(
+            BranchId::for_height(&network, BlockHeight::from_u32(activation_height - 1)),
+            BranchId::Sapling
+        );
+        assert_eq!(
+            BranchId::for_height(&network, BlockHeight::from_u32(activation_height)),
+            BranchId::Nu6_3
+        );
+    }
+
+    #[test]
+    fn pirate_transaction_reader_preserves_v6_ironwood_header() {
+        let tx = TransactionData::<Authorized>::from_parts_v6(
+            BranchId::Nu6_3,
+            0,
+            BlockHeight::from_u32(81),
+            None,
+            None,
+            None,
+            None,
+        )
+        .freeze()
+        .unwrap();
+        let mut raw = Vec::new();
+        tx.write(&mut raw).unwrap();
+
+        let parsed = read_pirate_transaction(&raw).unwrap().into_data();
+        assert_eq!(parsed.version(), TxVersion::V6);
+        assert_eq!(parsed.consensus_branch_id(), BranchId::Nu6_3);
+        assert!(parsed.orchard_bundle().is_none());
+        assert!(parsed.ironwood_bundle().is_none());
     }
 
     #[test]

@@ -1,12 +1,17 @@
 //! Data access layer
 
 mod address;
+mod birthday;
+mod payment_disclosure;
 
 use crate::address_book::ColorTag;
 use crate::frontier_witness::{
     construct_anchor_witnesses_from_db_state, resolve_orchard_anchor_from_db_state,
 };
-use crate::{models::*, Database, Result};
+use crate::{models::*, spending_protection, Database, Error, MasterKey, Result};
+use pirate_core::keys::{
+    ExtendedSpendingKey, IronwoodExtendedFullViewingKey, IronwoodExtendedSpendingKey,
+};
 use pirate_core::DEFAULT_FEE;
 use pirate_params::consensus::ConsensusParams;
 use rusqlite::params_from_iter;
@@ -21,7 +26,74 @@ type SpendingTxidBytes = [u8; 32];
 type TypedNullifier = (NoteType, NullifierBytes);
 type TypedUnlinkedSpend = (NoteType, NullifierBytes, SpendingTxidBytes);
 type TypedUnlinkedSpendMap = HashMap<TypedNullifier, SpendingTxidBytes>;
+type NoteOutputGroups = HashMap<(Vec<u8>, i64, NoteType), Vec<NoteRecord>>;
 const NOTE_SHARD_INDEX_BITS: u32 = 16;
+// Keep dynamic `IN` queries below SQLite's historical 999-variable default.
+const TRANSACTION_QUERY_CHUNK_SIZE: usize = 900;
+const SEED_KEY_SCAN_REPLAY_MARKER: &str = "seed_key_scan_replay_required";
+const LEGACY_SAPLING_ACCOUNT_DISCOVERY_MARKER: &str = "legacy_sapling_account_discovery_complete";
+
+// Older Stashi exports contain a child-derived parent tag. That ancestry label
+// does not change the key's authority; keep existing records when only it differs.
+fn ironwood_spending_material_matches(left: Option<&[u8]>, right: Option<&[u8]>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            match (
+                IronwoodExtendedSpendingKey::from_bytes(left),
+                IronwoodExtendedSpendingKey::from_bytes(right),
+            ) {
+                (Ok(left), Ok(right)) => left.same_key_material(&right),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn ironwood_viewing_material_matches(left: Option<&[u8]>, right: Option<&[u8]>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            match (
+                IronwoodExtendedFullViewingKey::from_bytes(left),
+                IronwoodExtendedFullViewingKey::from_bytes(right),
+            ) {
+                (Ok(left), Ok(right)) => left.same_key_material(&right),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn refresh_account_key_viewing_material(key: &mut AccountKey) -> Result<bool> {
+    let mut changed = false;
+
+    if let Some(extsk_bytes) = key.sapling_extsk.as_deref() {
+        let extsk = ExtendedSpendingKey::from_bytes(extsk_bytes)
+            .map_err(|error| Error::Validation(format!("Invalid Sapling spending key: {error}")))?;
+        let canonical_dfvk = Some(extsk.to_extended_fvk().to_bytes());
+        if key.sapling_dfvk != canonical_dfvk {
+            key.sapling_dfvk = canonical_dfvk;
+            changed = true;
+        }
+    }
+
+    if let Some(extsk_bytes) = key.orchard_extsk.as_deref() {
+        let extsk = IronwoodExtendedSpendingKey::from_bytes(extsk_bytes).map_err(|error| {
+            Error::Validation(format!("Invalid Ironwood spending key: {error}"))
+        })?;
+        let canonical_fvk = Some(extsk.to_extended_fvk().to_bytes());
+        if !ironwood_viewing_material_matches(key.orchard_fvk.as_deref(), canonical_fvk.as_deref())
+        {
+            key.orchard_fvk = canonical_fvk;
+            changed = true;
+        }
+    }
+
+    Ok(changed)
+}
 
 /// Repository for database operations
 pub struct Repository<'a> {
@@ -91,6 +163,105 @@ fn memo_bytes_are_effectively_empty(memo: &[u8]) -> bool {
     memo.is_empty() || memo.iter().all(|b| *b == 0)
 }
 
+fn merge_duplicate_note_records(mut notes: Vec<NoteRecord>) -> (NoteRecord, Vec<i64>) {
+    debug_assert!(!notes.is_empty());
+    notes.sort_by_key(|note| note.id.unwrap_or(i64::MAX));
+
+    // Keep the oldest row identity stable, but prefer the newest persisted scan
+    // material and fill any gaps from older rows.
+    let survivor_id = notes.iter().filter_map(|note| note.id).min();
+    let mut merged = notes.last().cloned().expect("note group is not empty");
+    merged.id = survivor_id;
+
+    if !note_value_is_valid(merged.value) {
+        if let Some(value) = notes
+            .iter()
+            .rev()
+            .map(|note| note.value)
+            .find(|value| note_value_is_valid(*value))
+        {
+            merged.value = value;
+        }
+    }
+    if merged.nullifier.iter().all(|byte| *byte == 0) {
+        if let Some(nullifier) = notes
+            .iter()
+            .rev()
+            .map(|note| &note.nullifier)
+            .find(|nullifier| !nullifier.is_empty() && !nullifier.iter().all(|byte| *byte == 0))
+        {
+            merged.nullifier.clone_from(nullifier);
+        }
+    }
+    if merged.commitment.is_empty() {
+        if let Some(commitment) = notes
+            .iter()
+            .rev()
+            .map(|note| &note.commitment)
+            .find(|commitment| !commitment.is_empty())
+        {
+            merged.commitment.clone_from(commitment);
+        }
+    }
+    if merged.height <= 0 {
+        if let Some(height) = notes
+            .iter()
+            .rev()
+            .map(|note| note.height)
+            .find(|height| *height > 0)
+        {
+            merged.height = height;
+        }
+    }
+
+    for note in notes.iter().rev() {
+        if merged.key_id.is_none() {
+            merged.key_id = note.key_id;
+        }
+        if merged.address_id.is_none() {
+            merged.address_id = note.address_id;
+        }
+        if merged.diversifier.as_ref().is_none_or(Vec::is_empty)
+            && note
+                .diversifier
+                .as_ref()
+                .is_some_and(|value| !value.is_empty())
+        {
+            merged.diversifier.clone_from(&note.diversifier);
+        }
+        if merged.note.as_ref().is_none_or(Vec::is_empty)
+            && note.note.as_ref().is_some_and(|value| !value.is_empty())
+        {
+            merged.note.clone_from(&note.note);
+        }
+        if merged.position.is_none() {
+            merged.position = note.position;
+        }
+        if merged
+            .memo
+            .as_deref()
+            .is_none_or(memo_bytes_are_effectively_empty)
+            && note
+                .memo
+                .as_deref()
+                .is_some_and(|memo| !memo_bytes_are_effectively_empty(memo))
+        {
+            merged.memo.clone_from(&note.memo);
+        }
+        if merged.spent_txid.is_none() {
+            merged.spent_txid.clone_from(&note.spent_txid);
+        }
+    }
+    merged.spent = notes.iter().any(|note| note.spent);
+
+    let duplicate_ids = notes
+        .iter()
+        .filter_map(|note| note.id)
+        .filter(|id| Some(*id) != survivor_id)
+        .collect();
+    (merged, duplicate_ids)
+}
+
 /// Convert raw txid bytes (internal/little-endian) into canonical display hex.
 fn txid_hex_from_bytes(txid_bytes: &[u8]) -> String {
     let mut display = txid_bytes.to_vec();
@@ -155,6 +326,63 @@ impl<'a> Repository<'a> {
         match encrypted {
             Some(e) => self.decrypt_blob(&e).map(Some),
             None => Ok(None),
+        }
+    }
+
+    fn reveal_spending_blob(&self, encrypted: &[u8]) -> Result<Option<Vec<u8>>> {
+        let value = self.decrypt_blob(encrypted)?;
+        spending_protection::reveal_for_active_session(&value)
+    }
+
+    fn reveal_optional_spending_blob(&self, encrypted: Option<Vec<u8>>) -> Result<Option<Vec<u8>>> {
+        match encrypted {
+            Some(value) => self.reveal_spending_blob(&value),
+            None => Ok(None),
+        }
+    }
+
+    fn protected_wallet_for_account(&self, account_id: i64) -> Result<Option<String>> {
+        self.db
+            .conn()
+            .query_row(
+                "SELECT wallet_id FROM signing_key_protection WHERE account_id = ?1",
+                [account_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    fn encrypt_spending_blob_for_wallet(&self, wallet_id: &str, value: &[u8]) -> Result<Vec<u8>> {
+        let value = if self.get_signing_protection(wallet_id)?.is_some() {
+            spending_protection::protect_for_active_session(wallet_id, value)?
+        } else {
+            value.to_vec()
+        };
+        self.encrypt_blob(&value)
+    }
+
+    fn encrypt_optional_spending_blob_for_wallet(
+        &self,
+        wallet_id: &str,
+        value: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>> {
+        value
+            .map(|value| self.encrypt_spending_blob_for_wallet(wallet_id, value))
+            .transpose()
+    }
+
+    fn encrypt_optional_spending_blob_for_account(
+        &self,
+        account_id: i64,
+        value: Option<&[u8]>,
+    ) -> Result<Option<Vec<u8>>> {
+        match (self.protected_wallet_for_account(account_id)?, value) {
+            (Some(wallet_id), Some(value)) => self
+                .encrypt_spending_blob_for_wallet(&wallet_id, value)
+                .map(Some),
+            (None, Some(value)) => self.encrypt_blob(value).map(Some),
+            (_, None) => Ok(None),
         }
     }
 
@@ -424,7 +652,7 @@ impl<'a> Repository<'a> {
         };
         let table = match note_type {
             crate::models::NoteType::Sapling => "sapling_tree_shards",
-            crate::models::NoteType::Orchard => "orchard_tree_shards",
+            crate::models::NoteType::Ironwood => "orchard_tree_shards",
         };
         let mut stmt = self.db.conn().prepare(&format!(
             "SELECT
@@ -453,6 +681,57 @@ impl<'a> Repository<'a> {
             Err(_) => return Ok(None),
         };
         Ok(Some((start_u64, end_u64)))
+    }
+
+    fn witness_repair_replay_start(
+        &self,
+        requested_start: u64,
+        wallet_birthday: u64,
+        sapling_position: Option<i64>,
+        orchard_position: Option<i64>,
+    ) -> Result<u64> {
+        if sapling_position.is_none() && orchard_position.is_none() {
+            return Ok(requested_start.max(wallet_birthday).max(1));
+        }
+
+        let shard_start = |position: i64| {
+            let position = u64::try_from(position).ok()?;
+            i64::try_from((position >> NOTE_SHARD_INDEX_BITS) << NOTE_SHARD_INDEX_BITS).ok()
+        };
+        let sapling_shard_start = sapling_position.and_then(shard_start);
+        let orchard_shard_start = orchard_position.and_then(shard_start);
+        let checkpoint_ceiling =
+            i64::try_from(requested_start.saturating_sub(1)).map_err(|_| {
+                crate::Error::Storage(format!(
+                    "witness repair start {} exceeds i64::MAX",
+                    requested_start
+                ))
+            })?;
+
+        // A checkpoint inside a root-backed shard cannot be used to reconstruct a
+        // newly discovered mark in that shard. Rewind both pools to the newest
+        // common checkpoint strictly before every affected shard instead.
+        let checkpoint: Option<u32> = self.db.conn().query_row(
+            r#"
+            SELECT MAX(s.checkpoint_id)
+            FROM sapling_tree_checkpoints s
+            INNER JOIN orchard_tree_checkpoints o
+                ON o.checkpoint_id = s.checkpoint_id
+            WHERE s.checkpoint_id <= ?1
+              AND (?2 IS NULL OR s.position IS NULL OR s.position < ?2)
+              AND (?3 IS NULL OR o.position IS NULL OR o.position < ?3)
+            "#,
+            params![checkpoint_ceiling, sapling_shard_start, orchard_shard_start],
+            |row| row.get(0),
+        )?;
+
+        Ok(checkpoint
+            .map(u64::from)
+            .map(|height| height.saturating_add(1))
+            .unwrap_or(wallet_birthday)
+            .max(wallet_birthday)
+            .max(1)
+            .min(requested_start.max(wallet_birthday).max(1)))
     }
 
     fn upsert_note_shard_metadata(
@@ -495,7 +774,7 @@ impl<'a> Repository<'a> {
                     contains_marked = 1
                 "#
             }
-            crate::models::NoteType::Orchard => {
+            crate::models::NoteType::Ironwood => {
                 r#"
                 INSERT INTO orchard_note_shards (
                     shard_index,
@@ -606,7 +885,7 @@ impl<'a> Repository<'a> {
     ) -> Result<i64> {
         let note_type_str = match note.note_type {
             crate::models::NoteType::Sapling => "Sapling",
-            crate::models::NoteType::Orchard => "Orchard",
+            crate::models::NoteType::Ironwood => "Orchard",
         };
 
         // Encrypt ALL fields for maximum privacy (Pirate Chain privacy-first wallet)
@@ -684,7 +963,7 @@ impl<'a> Repository<'a> {
         })?;
         let note_type_str = match note.note_type {
             crate::models::NoteType::Sapling => "Sapling",
-            crate::models::NoteType::Orchard => "Orchard",
+            crate::models::NoteType::Ironwood => "Orchard",
         };
         let encrypted_account_id = self.encrypt_int64(note.account_id)?;
         let encrypted_value = self.encrypt_int64(note.value)?;
@@ -739,6 +1018,79 @@ impl<'a> Repository<'a> {
     /// Update an existing note without updating shard metadata. Intended for batch sync persistence.
     pub fn update_note_by_id_without_shard_metadata(&self, note: &NoteRecord) -> Result<()> {
         self.update_note_by_id_with_options(note, false)
+    }
+
+    /// Load existing rows for logical note outputs before a sync upsert.
+    ///
+    /// Spent rows participate in output identity. Legacy duplicate rows are folded
+    /// transactionally so rescanning an already-spent output cannot grow the raw table.
+    pub fn prepare_note_upserts(
+        &self,
+        account_id: i64,
+        outputs: &HashSet<(Vec<u8>, i64, NoteType)>,
+    ) -> Result<Vec<NoteRecord>> {
+        if outputs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let load_grouped = || -> Result<NoteOutputGroups> {
+            let mut grouped = HashMap::new();
+            for note in self.get_account_notes_matching_outputs(account_id, Some(outputs))? {
+                let key = (note.txid.clone(), note.output_index, note.note_type);
+                grouped.entry(key).or_insert_with(Vec::new).push(note);
+            }
+            Ok(grouped)
+        };
+        let grouped = load_grouped()?;
+        if grouped.values().all(|rows| rows.len() == 1) {
+            let mut canonical = grouped.into_values().flatten().collect::<Vec<_>>();
+            canonical.sort_by_key(|note| note.id.unwrap_or(i64::MAX));
+            return Ok(canonical);
+        }
+
+        // Duplicate repair is rare. Re-read under the write transaction so a
+        // concurrent spend update cannot be overwritten by stale merged state.
+        let conn = self.db.conn();
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let result = (|| -> Result<Vec<NoteRecord>> {
+            let grouped = load_grouped()?;
+            let mut canonical = Vec::with_capacity(grouped.len());
+            for (_, rows) in grouped {
+                if rows.len() == 1 {
+                    canonical.extend(rows);
+                    continue;
+                }
+
+                let (merged, duplicate_ids) = merge_duplicate_note_records(rows);
+                self.update_note_by_id_without_shard_metadata(&merged)?;
+                for duplicate_id in &duplicate_ids {
+                    conn.execute("DELETE FROM notes WHERE id = ?1", params![duplicate_id])?;
+                }
+                tracing::info!(
+                    account_id,
+                    survivor_id = merged.id,
+                    removed_rows = duplicate_ids.len(),
+                    "Consolidated duplicate encrypted note rows"
+                );
+                canonical.push(merged);
+            }
+            canonical.sort_by_key(|note| note.id.unwrap_or(i64::MAX));
+            Ok(canonical)
+        })();
+
+        match result {
+            Ok(canonical) => {
+                if let Err(error) = conn.execute_batch("COMMIT;") {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(error.into());
+                }
+                Ok(canonical)
+            }
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                Err(error)
+            }
+        }
     }
 
     /// Batch-update note shard metadata for a sync batch.
@@ -798,7 +1150,7 @@ impl<'a> Repository<'a> {
                         contains_marked = 1
                     "#
                 }
-                crate::models::NoteType::Orchard => {
+                crate::models::NoteType::Ironwood => {
                     r#"
                     INSERT INTO orchard_note_shards (
                         shard_index,
@@ -856,6 +1208,259 @@ impl<'a> Repository<'a> {
             params![txid_hex, height, timestamp, fee],
         )?;
         Ok(())
+    }
+
+    /// Persist the exact recipient value for a wallet-authored transaction.
+    ///
+    /// This metadata survives rescans because it records user intent rather
+    /// than an observation derived from the chain.
+    pub fn upsert_outgoing_transaction_intent(
+        &self,
+        account_id: i64,
+        txid_hex: &str,
+        amount: u64,
+        fee: u64,
+        broadcast_at: i64,
+        expiry_height: u32,
+    ) -> Result<()> {
+        let txid = txid_hex.trim().to_ascii_lowercase();
+        if txid.len() != 64 || !txid.chars().all(|character| character.is_ascii_hexdigit()) {
+            return Err(Error::Validation(
+                "Outgoing transaction ID must be 32-byte hexadecimal".to_string(),
+            ));
+        }
+        let amount = i64::try_from(amount)
+            .map_err(|_| Error::Validation("Outgoing amount exceeds storage range".to_string()))?;
+        let fee = i64::try_from(fee)
+            .map_err(|_| Error::Validation("Transaction fee exceeds storage range".to_string()))?;
+        let encrypted_account_id = self.encrypt_int64(account_id)?;
+        let encrypted_amount = self.encrypt_int64(amount)?;
+        let encrypted_fee = self.encrypt_int64(fee)?;
+
+        let tx = self.db.conn().unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO outgoing_transaction_intents
+                (txid, account_id, amount, fee, broadcast_at, expiry_height)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(txid) DO UPDATE SET
+                account_id = excluded.account_id,
+                amount = excluded.amount,
+                fee = excluded.fee,
+                broadcast_at = excluded.broadcast_at,
+                expiry_height = excluded.expiry_height",
+            params![
+                txid,
+                encrypted_account_id,
+                encrypted_amount,
+                encrypted_fee,
+                broadcast_at,
+                expiry_height
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO transactions (txid, height, timestamp, fee)
+             VALUES (?1, 0, ?2, ?3)
+             ON CONFLICT(txid) DO UPDATE SET
+                timestamp = CASE
+                    WHEN transactions.height > 0 THEN transactions.timestamp
+                    ELSE excluded.timestamp
+                END,
+                fee = excluded.fee",
+            params![txid, broadcast_at, fee],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Return durable outgoing intents owned by one account.
+    pub fn get_outgoing_transaction_intents(
+        &self,
+        account_id: i64,
+    ) -> Result<Vec<OutgoingTransactionIntent>> {
+        let mut stmt = self.db.conn().prepare(
+            "SELECT txid, account_id, amount, fee, broadcast_at, expiry_height
+             FROM outgoing_transaction_intents
+             ORDER BY broadcast_at DESC, txid DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, u32>(5)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut intents = Vec::new();
+        for (
+            txid,
+            encrypted_account_id,
+            encrypted_amount,
+            encrypted_fee,
+            broadcast_at,
+            expiry_height,
+        ) in rows
+        {
+            if self.decrypt_int64(&encrypted_account_id)? != account_id {
+                continue;
+            }
+            let amount = self.decrypt_int64(&encrypted_amount)?;
+            let fee = self.decrypt_int64(&encrypted_fee)?;
+            intents.push(OutgoingTransactionIntent {
+                txid,
+                account_id,
+                amount: u64::try_from(amount).map_err(|_| {
+                    Error::Storage("Stored outgoing amount is negative".to_string())
+                })?,
+                fee: u64::try_from(fee).map_err(|_| {
+                    Error::Storage("Stored transaction fee is negative".to_string())
+                })?,
+                broadcast_at,
+                expiry_height,
+            });
+        }
+        Ok(intents)
+    }
+
+    fn outgoing_transaction_is_confirmed(&self, txid: &str) -> Result<bool> {
+        let mut candidates = vec![txid.to_string()];
+        if let Some(reversed) = reverse_txid_hex(txid) {
+            if reversed != txid {
+                candidates.push(reversed);
+            }
+        }
+        Ok(self
+            .get_transaction_heights(&candidates)?
+            .values()
+            .any(|height| *height > 0))
+    }
+
+    /// Give pre-expiry-schema outgoing intents a conservative reconciliation
+    /// height measured from the wallet's stable, locally scanned tip.
+    ///
+    /// Waiting a full transaction lifetime after the upgrade avoids guessing
+    /// the original signing height and prevents a legacy pending entry from
+    /// being released while it could still be mined.
+    pub fn initialize_legacy_outgoing_expiries(
+        &self,
+        account_id: i64,
+        local_height: u64,
+        transaction_lifetime: u32,
+    ) -> Result<u64> {
+        let expiry_height = local_height
+            .saturating_add(u64::from(transaction_lifetime))
+            .min(u64::from(u32::MAX)) as u32;
+        let mut updated = 0u64;
+
+        for intent in self.get_outgoing_transaction_intents(account_id)? {
+            if intent.expiry_height != 0 || self.outgoing_transaction_is_confirmed(&intent.txid)? {
+                continue;
+            }
+            updated = updated.saturating_add(self.db.conn().execute(
+                "UPDATE outgoing_transaction_intents
+                 SET expiry_height = ?1
+                 WHERE txid = ?2 AND expiry_height = 0",
+                params![expiry_height, intent.txid],
+            )? as u64);
+        }
+
+        Ok(updated)
+    }
+
+    /// Release notes locked by wallet-authored transactions that are now
+    /// consensus-invalid because the locally scanned chain passed their expiry
+    /// height without observing a confirmation.
+    pub fn release_expired_outgoing_notes(
+        &self,
+        account_id: i64,
+        local_height: u64,
+    ) -> Result<u64> {
+        let mut expired_txids = std::collections::HashSet::<[u8; 32]>::new();
+        for intent in self.get_outgoing_transaction_intents(account_id)? {
+            if intent.expiry_height == 0
+                || local_height <= u64::from(intent.expiry_height)
+                || self.outgoing_transaction_is_confirmed(&intent.txid)?
+            {
+                continue;
+            }
+            let Ok(mut direct) = hex::decode(&intent.txid) else {
+                continue;
+            };
+            if direct.len() != 32 {
+                continue;
+            }
+            let mut direct_bytes = [0u8; 32];
+            direct_bytes.copy_from_slice(&direct);
+            expired_txids.insert(direct_bytes);
+            direct.reverse();
+            let mut reversed_bytes = [0u8; 32];
+            reversed_bytes.copy_from_slice(&direct);
+            expired_txids.insert(reversed_bytes);
+        }
+        if expired_txids.is_empty() {
+            return Ok(0);
+        }
+
+        let mut stmt = self.db.conn().prepare(
+            "SELECT id, account_id, spent, spent_txid
+             FROM notes
+             WHERE spent_txid IS NOT NULL",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Option<Vec<u8>>>(3)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut release_ids = Vec::new();
+        for (id, encrypted_account_id, encrypted_spent, encrypted_spent_txid) in rows {
+            if self.decrypt_int64(&encrypted_account_id)? != account_id
+                || !self.decrypt_bool(&encrypted_spent)?
+            {
+                continue;
+            }
+            let Some(spent_txid) = self.decrypt_optional_blob(encrypted_spent_txid)? else {
+                continue;
+            };
+            let Ok(spent_txid) = <[u8; 32]>::try_from(spent_txid.as_slice()) else {
+                continue;
+            };
+            if !expired_txids.contains(&spent_txid) {
+                continue;
+            }
+            release_ids.push(id);
+        }
+        if release_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let encrypted_unspent = self.encrypt_bool(false)?;
+        let conn = self.db.conn();
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let mut released = 0u64;
+        for id in release_ids {
+            if let Err(error) = conn.execute(
+                "UPDATE notes SET spent = ?1, spent_txid = NULL WHERE id = ?2",
+                params![encrypted_unspent.clone(), id],
+            ) {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(error.into());
+            }
+            released = released.saturating_add(1);
+        }
+        conn.execute_batch("COMMIT;")?;
+
+        Ok(released)
     }
 
     /// Insert or update an outgoing memo for a transaction.
@@ -920,112 +1525,90 @@ impl<'a> Repository<'a> {
     }
 
     fn get_transaction_timestamps(&self, txids: &[String]) -> Result<HashMap<String, i64>> {
-        if txids.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        // Build a `WHERE txid IN (?, ?, ...)` query dynamically.
-        let placeholders = std::iter::repeat_n("?", txids.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT txid, timestamp FROM transactions WHERE txid IN ({})",
-            placeholders
-        );
-
-        let mut stmt = self.db.conn().prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(txids.iter()), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?;
-
         let mut map = HashMap::new();
-        for r in rows {
-            let (txid, ts) = r?;
-            map.insert(txid, ts);
+        for txid_chunk in txids.chunks(TRANSACTION_QUERY_CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", txid_chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT txid, timestamp FROM transactions WHERE txid IN ({})",
+                placeholders
+            );
+            let mut stmt = self.db.conn().prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(txid_chunk.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (txid, timestamp) = row?;
+                map.insert(txid, timestamp);
+            }
         }
         Ok(map)
     }
 
     fn get_transaction_heights(&self, txids: &[String]) -> Result<HashMap<String, i64>> {
-        if txids.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        let placeholders = std::iter::repeat_n("?", txids.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT txid, height FROM transactions WHERE txid IN ({})",
-            placeholders
-        );
-
-        let mut stmt = self.db.conn().prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(txids.iter()), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?;
-
         let mut map = HashMap::new();
-        for r in rows {
-            let (txid, height) = r?;
-            map.insert(txid, height);
+        for txid_chunk in txids.chunks(TRANSACTION_QUERY_CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", txid_chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT txid, height FROM transactions WHERE txid IN ({})",
+                placeholders
+            );
+            let mut stmt = self.db.conn().prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(txid_chunk.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (txid, height) = row?;
+                map.insert(txid, height);
+            }
         }
-
         Ok(map)
     }
 
     fn get_transaction_fees(&self, txids: &[String]) -> Result<HashMap<String, u64>> {
-        if txids.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        let placeholders = std::iter::repeat_n("?", txids.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT txid, fee FROM transactions WHERE txid IN ({})",
-            placeholders
-        );
-
-        let mut stmt = self.db.conn().prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(txids.iter()), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })?;
-
         let mut map = HashMap::new();
-        for r in rows {
-            let (txid, fee) = r?;
-            let fee = if fee < 0 { 0 } else { fee as u64 };
-            map.insert(txid, fee);
+        for txid_chunk in txids.chunks(TRANSACTION_QUERY_CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", txid_chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT txid, fee FROM transactions WHERE txid IN ({})",
+                placeholders
+            );
+            let mut stmt = self.db.conn().prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(txid_chunk.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (txid, fee) = row?;
+                map.insert(txid, u64::try_from(fee).unwrap_or(0));
+            }
         }
-
         Ok(map)
     }
 
     fn get_transaction_memos(&self, txids: &[String]) -> Result<HashMap<String, Vec<u8>>> {
-        if txids.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        let placeholders = std::iter::repeat_n("?", txids.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT t.txid, m.memo FROM memos m INNER JOIN transactions t ON m.tx_id = t.id WHERE t.txid IN ({})",
-            placeholders
-        );
-
-        let mut stmt = self.db.conn().prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(txids.iter()), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })?;
-
         let mut map = HashMap::new();
-        for r in rows {
-            let (txid, encrypted_memo) = r?;
-            let memo = self.decrypt_blob(&encrypted_memo)?;
-            map.insert(txid, memo);
+        for txid_chunk in txids.chunks(TRANSACTION_QUERY_CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", txid_chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT t.txid, m.memo FROM memos m INNER JOIN transactions t ON m.tx_id = t.id WHERE t.txid IN ({})",
+                placeholders
+            );
+            let mut stmt = self.db.conn().prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(txid_chunk.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?;
+            for row in rows {
+                let (txid, encrypted_memo) = row?;
+                map.insert(txid, self.decrypt_blob(&encrypted_memo)?);
+            }
         }
-
         Ok(map)
     }
 
@@ -1042,7 +1625,7 @@ impl<'a> Repository<'a> {
             .query_map([], |row| {
                 let note_type_str: String = row.get(2)?;
                 let note_type = match note_type_str.as_str() {
-                    "Orchard" => crate::models::NoteType::Orchard,
+                    "Orchard" => crate::models::NoteType::Ironwood,
                     _ => crate::models::NoteType::Sapling, // Default to Sapling for backward compatibility
                 };
 
@@ -1200,7 +1783,7 @@ impl<'a> Repository<'a> {
             .query_map([], |row| {
                 let note_type_str: String = row.get(2)?;
                 let note_type = match note_type_str.as_str() {
-                    "Orchard" => crate::models::NoteType::Orchard,
+                    "Orchard" => crate::models::NoteType::Ironwood,
                     _ => crate::models::NoteType::Sapling,
                 };
                 Ok((
@@ -1292,7 +1875,7 @@ impl<'a> Repository<'a> {
 
         let view_name = match note_type {
             crate::models::NoteType::Sapling => "v_sapling_shard_unscanned_ranges",
-            crate::models::NoteType::Orchard => "v_orchard_shard_unscanned_ranges",
+            crate::models::NoteType::Ironwood => "v_orchard_shard_unscanned_ranges",
         };
         let placeholders = std::iter::repeat_n("?", shard_indices.len())
             .collect::<Vec<_>>()
@@ -1350,7 +1933,7 @@ impl<'a> Repository<'a> {
             .query_map([], |row| {
                 let note_type_str: String = row.get(2)?;
                 let note_type = match note_type_str.as_str() {
-                    "Orchard" => crate::models::NoteType::Orchard,
+                    "Orchard" => crate::models::NoteType::Ironwood,
                     _ => crate::models::NoteType::Sapling,
                 };
 
@@ -1486,12 +2069,18 @@ impl<'a> Repository<'a> {
         Ok(WalletSecret {
             wallet_id: secret.wallet_id.clone(), // Stored plaintext as canonical lookup key
             account_id: secret.account_id,       // Will be encrypted in upsert_wallet_secret
-            extsk: self.encrypt_blob(&secret.extsk)?,
+            extsk: self.encrypt_spending_blob_for_wallet(&secret.wallet_id, &secret.extsk)?,
             dfvk: self.encrypt_optional_blob(secret.dfvk.as_deref())?, // Encrypt viewing key for privacy
-            orchard_extsk: self.encrypt_optional_blob(secret.orchard_extsk.as_deref())?,
+            orchard_extsk: self.encrypt_optional_spending_blob_for_wallet(
+                &secret.wallet_id,
+                secret.orchard_extsk.as_deref(),
+            )?,
             sapling_ivk: self.encrypt_optional_blob(secret.sapling_ivk.as_deref())?, // Encrypt viewing key for privacy
             orchard_ivk: self.encrypt_optional_blob(secret.orchard_ivk.as_deref())?, // Encrypt viewing key for privacy
-            encrypted_mnemonic: self.encrypt_optional_blob(secret.encrypted_mnemonic.as_deref())?,
+            encrypted_mnemonic: self.encrypt_optional_spending_blob_for_wallet(
+                &secret.wallet_id,
+                secret.encrypted_mnemonic.as_deref(),
+            )?,
             mnemonic_language: secret.mnemonic_language.clone(),
             created_at: secret.created_at, // Will be encrypted in upsert_wallet_secret
         })
@@ -1519,12 +2108,14 @@ impl<'a> Repository<'a> {
             let encrypted_created_at: Vec<u8> = row.get(9)?;
 
             let account_id = self.decrypt_int64(&encrypted_account_id)?;
-            let extsk = self.decrypt_blob(&encrypted_extsk)?;
+            let extsk = self
+                .reveal_spending_blob(&encrypted_extsk)?
+                .unwrap_or_default();
             let dfvk = self.decrypt_optional_blob(encrypted_dfvk)?; // Decrypt viewing key for privacy
-            let orchard_extsk = self.decrypt_optional_blob(encrypted_orchard_extsk)?;
+            let orchard_extsk = self.reveal_optional_spending_blob(encrypted_orchard_extsk)?;
             let sapling_ivk = self.decrypt_optional_blob(encrypted_sapling_ivk)?; // Decrypt viewing key for privacy
             let orchard_ivk = self.decrypt_optional_blob(encrypted_orchard_ivk)?; // Decrypt viewing key for privacy
-            let encrypted_mnemonic = self.decrypt_optional_blob(encrypted_mnemonic)?;
+            let encrypted_mnemonic = self.reveal_optional_spending_blob(encrypted_mnemonic)?;
             let created_at = self.decrypt_int64(&encrypted_created_at)?;
 
             return Ok(Some(WalletSecret {
@@ -1542,6 +2133,344 @@ impl<'a> Repository<'a> {
         }
 
         Ok(None)
+    }
+
+    /// Load wallet-scoped signing protection metadata.
+    pub fn get_signing_protection(
+        &self,
+        wallet_id: &str,
+    ) -> Result<Option<SigningProtectionRecord>> {
+        self.db
+            .conn()
+            .query_row(
+                "SELECT wallet_id, account_id, kdf_salt, credential_check FROM signing_key_protection WHERE wallet_id = ?1",
+                [wallet_id],
+                |row| {
+                    Ok(SigningProtectionRecord {
+                        wallet_id: row.get(0)?,
+                        account_id: row.get(1)?,
+                        kdf_salt: row.get(2)?,
+                        credential_check: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Atomically wrap every spend-capable field for one wallet with a
+    /// wallet-scoped key. Viewing material remains available to sync.
+    pub fn enable_signing_protection(
+        &self,
+        wallet_id: &str,
+        account_id: i64,
+        kdf_salt: &[u8],
+        credential_check: &[u8],
+        signing_key: &MasterKey,
+    ) -> Result<()> {
+        if self.get_signing_protection(wallet_id)?.is_some() {
+            return Err(Error::Validation(
+                "wallet signing protection is already enabled".to_string(),
+            ));
+        }
+
+        let secret = self
+            .get_wallet_secret(wallet_id)?
+            .ok_or_else(|| Error::NotFound(format!("wallet secret {wallet_id}")))?;
+        if secret.account_id != account_id {
+            return Err(Error::Validation(
+                "wallet signing account does not match wallet secret".to_string(),
+            ));
+        }
+        let account_keys = self.get_account_keys(account_id)?;
+        let has_spending_material = !secret.extsk.is_empty()
+            || secret.orchard_extsk.is_some()
+            || secret.encrypted_mnemonic.is_some()
+            || account_keys.iter().any(|key| {
+                key.sapling_extsk.is_some()
+                    || key.orchard_extsk.is_some()
+                    || key.encrypted_mnemonic.is_some()
+            });
+        if !has_spending_material {
+            return Err(Error::Validation(
+                "watch-only wallets have no spending material to protect".to_string(),
+            ));
+        }
+
+        let protect = |value: &[u8]| -> Result<Vec<u8>> {
+            if value.is_empty() {
+                Ok(Vec::new())
+            } else {
+                spending_protection::protect_with_key(wallet_id, signing_key, value)
+            }
+        };
+        let protect_optional =
+            |value: Option<&[u8]>| -> Result<Option<Vec<u8>>> { value.map(protect).transpose() };
+        let encrypted_secret = WalletSecret {
+            wallet_id: secret.wallet_id.clone(),
+            account_id: secret.account_id,
+            extsk: self.encrypt_blob(&protect(&secret.extsk)?)?,
+            dfvk: self.encrypt_optional_blob(secret.dfvk.as_deref())?,
+            orchard_extsk: self.encrypt_optional_blob(
+                protect_optional(secret.orchard_extsk.as_deref())?.as_deref(),
+            )?,
+            sapling_ivk: self.encrypt_optional_blob(secret.sapling_ivk.as_deref())?,
+            orchard_ivk: self.encrypt_optional_blob(secret.orchard_ivk.as_deref())?,
+            encrypted_mnemonic: self.encrypt_optional_blob(
+                protect_optional(secret.encrypted_mnemonic.as_deref())?.as_deref(),
+            )?,
+            mnemonic_language: secret.mnemonic_language.clone(),
+            created_at: secret.created_at,
+        };
+
+        let mut encrypted_keys = Vec::with_capacity(account_keys.len());
+        for key in account_keys {
+            encrypted_keys.push(AccountKey {
+                id: key.id,
+                account_id: key.account_id,
+                key_type: key.key_type,
+                key_scope: key.key_scope,
+                label: key.label,
+                birthday_height: key.birthday_height,
+                created_at: key.created_at,
+                spendable: key.spendable,
+                sapling_extsk: self.encrypt_optional_blob(
+                    protect_optional(key.sapling_extsk.as_deref())?.as_deref(),
+                )?,
+                sapling_dfvk: self.encrypt_optional_blob(key.sapling_dfvk.as_deref())?,
+                orchard_extsk: self.encrypt_optional_blob(
+                    protect_optional(key.orchard_extsk.as_deref())?.as_deref(),
+                )?,
+                orchard_fvk: self.encrypt_optional_blob(key.orchard_fvk.as_deref())?,
+                encrypted_mnemonic: self.encrypt_optional_blob(
+                    protect_optional(key.encrypted_mnemonic.as_deref())?.as_deref(),
+                )?,
+            });
+        }
+
+        let conn = self.db.conn();
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<()> {
+            self.upsert_wallet_secret(&encrypted_secret)?;
+            for key in &encrypted_keys {
+                self.upsert_account_key(key)?;
+            }
+            conn.execute(
+                "INSERT INTO signing_key_protection (wallet_id, account_id, kdf_salt, credential_check) VALUES (?1, ?2, ?3, ?4)",
+                params![wallet_id, account_id, kdf_salt, credential_check],
+            )?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => conn.execute_batch("COMMIT").map_err(Into::into),
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
+    }
+
+    /// Reconcile the primary seed key with the wallet secret without discarding
+    /// any older spending key that may still control funds.
+    ///
+    /// Returns the canonical seed key id and whether sync must replay historical
+    /// blocks before the reconciled key set is considered complete.
+    pub fn reconcile_primary_seed_account_key(
+        &self,
+        secret: &WalletSecret,
+        birthday_height: i64,
+    ) -> Result<(i64, bool)> {
+        if secret.extsk.is_empty() {
+            return Err(Error::Validation(
+                "A spending wallet must contain a Sapling spending key".to_string(),
+            ));
+        }
+
+        let sapling_extsk = ExtendedSpendingKey::from_bytes(&secret.extsk)
+            .map_err(|error| Error::Validation(format!("Invalid Sapling spending key: {error}")))?;
+        let canonical_sapling_dfvk = Some(sapling_extsk.to_extended_fvk().to_bytes());
+        let canonical_ironwood_fvk = secret
+            .orchard_extsk
+            .as_deref()
+            .map(IronwoodExtendedSpendingKey::from_bytes)
+            .transpose()
+            .map_err(|error| Error::Validation(format!("Invalid Ironwood spending key: {error}")))?
+            .map(|extsk| extsk.to_extended_fvk().to_bytes());
+
+        let conn = self.db.conn();
+        // Provisioning already owns a transaction so account, secret, and key
+        // publication remain atomic. Standalone repair callers still need this
+        // method to acquire and settle their own write transaction.
+        let owns_transaction = conn.is_autocommit();
+        if owns_transaction {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+        }
+        let result = (|| -> Result<(i64, bool)> {
+            let keys = self.get_account_keys(secret.account_id)?;
+            let canonical_index = keys.iter().position(|key| {
+                key.key_scope == KeyScope::Account
+                    && key.sapling_extsk.as_deref() == Some(secret.extsk.as_slice())
+                    && ironwood_spending_material_matches(
+                        key.orchard_extsk.as_deref(),
+                        secret.orchard_extsk.as_deref(),
+                    )
+            });
+
+            let mut updates = Vec::new();
+            let mut new_seed = None;
+            let mut scan_keys_changed = false;
+            let primary_key_id = if let Some(index) = canonical_index {
+                let mut canonical = keys[index].clone();
+                let id = canonical
+                    .id
+                    .ok_or_else(|| Error::Storage("Stored seed key has no id".to_string()))?;
+                let ironwood_viewing_changed = !ironwood_viewing_material_matches(
+                    canonical.orchard_fvk.as_deref(),
+                    canonical_ironwood_fvk.as_deref(),
+                );
+                let viewing_material_changed =
+                    canonical.sapling_dfvk != canonical_sapling_dfvk || ironwood_viewing_changed;
+                // An earlier rescan can discover history before the original
+                // wallet metadata birthday. Ordinary key/address reads must
+                // never move that established scan floor forward again.
+                let reconciled_birthday = canonical.birthday_height.min(birthday_height);
+                let metadata_changed = canonical.key_type != KeyType::Seed
+                    || canonical.birthday_height != reconciled_birthday
+                    || !canonical.spendable
+                    || canonical.encrypted_mnemonic != secret.encrypted_mnemonic;
+                if viewing_material_changed || metadata_changed {
+                    canonical.key_type = KeyType::Seed;
+                    canonical.key_scope = KeyScope::Account;
+                    canonical.label = Some("Seed".to_string());
+                    canonical.birthday_height = reconciled_birthday;
+                    canonical.spendable = true;
+                    canonical.sapling_dfvk = canonical_sapling_dfvk.clone();
+                    if ironwood_viewing_changed {
+                        canonical.orchard_fvk = canonical_ironwood_fvk.clone();
+                    }
+                    canonical.encrypted_mnemonic = secret.encrypted_mnemonic.clone();
+                    updates.push(canonical);
+                }
+                scan_keys_changed |= viewing_material_changed;
+                id
+            } else {
+                scan_keys_changed = true;
+                new_seed = Some(AccountKey {
+                    id: None,
+                    account_id: secret.account_id,
+                    key_type: KeyType::Seed,
+                    key_scope: KeyScope::Account,
+                    label: Some("Seed".to_string()),
+                    birthday_height,
+                    created_at: secret.created_at,
+                    spendable: true,
+                    sapling_extsk: Some(secret.extsk.clone()),
+                    sapling_dfvk: canonical_sapling_dfvk.clone(),
+                    orchard_extsk: secret.orchard_extsk.clone(),
+                    orchard_fvk: canonical_ironwood_fvk.clone(),
+                    encrypted_mnemonic: secret.encrypted_mnemonic.clone(),
+                });
+                0
+            };
+
+            for (index, key) in keys.iter().enumerate() {
+                if Some(index) == canonical_index
+                    || key.key_type != KeyType::Seed
+                    || key.key_scope != KeyScope::Account
+                {
+                    continue;
+                }
+
+                let mut previous = key.clone();
+                previous.key_type =
+                    if previous.sapling_extsk.is_some() || previous.orchard_extsk.is_some() {
+                        KeyType::ImportSpend
+                    } else {
+                        KeyType::ImportView
+                    };
+                previous.spendable = previous.key_type == KeyType::ImportSpend;
+                if previous
+                    .label
+                    .as_deref()
+                    .is_none_or(|label| label == "Seed")
+                {
+                    previous.label = Some("Previous wallet key".to_string());
+                }
+                previous.encrypted_mnemonic = None;
+                scan_keys_changed |= refresh_account_key_viewing_material(&mut previous)?;
+                updates.push(previous);
+            }
+
+            let replay_was_pending = self.seed_key_scan_replay_required()?;
+            if updates.is_empty() && new_seed.is_none() {
+                return Ok((primary_key_id, replay_was_pending));
+            }
+
+            let encrypted_updates = updates
+                .iter()
+                .map(|key| self.encrypt_account_key_fields(key))
+                .collect::<Result<Vec<_>>>()?;
+            let encrypted_new_seed = new_seed
+                .as_ref()
+                .map(|key| self.encrypt_account_key_fields(key))
+                .transpose()?;
+
+            for key in &encrypted_updates {
+                self.upsert_account_key(key)?;
+            }
+            let key_id = if let Some(key) = encrypted_new_seed.as_ref() {
+                self.upsert_account_key(key)?
+            } else {
+                primary_key_id
+            };
+            if scan_keys_changed {
+                conn.execute(
+                    "INSERT INTO migration_state (key, value, updated_at) VALUES (?1, '1', ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![SEED_KEY_SCAN_REPLAY_MARKER, chrono::Utc::now().to_rfc3339()],
+                )?;
+            }
+            Ok((key_id, replay_was_pending || scan_keys_changed))
+        })();
+
+        match result {
+            Ok(value) if owns_transaction => {
+                if let Err(error) = conn.execute_batch("COMMIT") {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(error.into());
+                }
+                Ok(value)
+            }
+            Ok(value) => Ok(value),
+            Err(error) => {
+                if owns_transaction {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Return whether a seed-key repair requires historical block replay.
+    pub fn seed_key_scan_replay_required(&self) -> Result<bool> {
+        let value = self
+            .db
+            .conn()
+            .query_row(
+                "SELECT value FROM migration_state WHERE key = ?1",
+                [SEED_KEY_SCAN_REPLAY_MARKER],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(value.as_deref() == Some("1"))
+    }
+
+    /// Clear the durable seed-key replay marker after scan state is rewound.
+    pub fn clear_seed_key_scan_replay_required(&self) -> Result<()> {
+        self.db.conn().execute(
+            "DELETE FROM migration_state WHERE key = ?1",
+            [SEED_KEY_SCAN_REPLAY_MARKER],
+        )?;
+        Ok(())
     }
 
     /// Insert or update an account key (expects encrypted key material fields).
@@ -1600,6 +2529,412 @@ impl<'a> Repository<'a> {
         }
     }
 
+    /// Older import callers did not record historical coverage requirements.
+    /// Schedule one conservative replay for those wallets, atomically with a
+    /// migration marker so a completed recovery is not repeated on every open.
+    pub fn ensure_imported_key_replay_migration(&self) -> Result<()> {
+        let tx = self.db.conn().unchecked_transaction()?;
+        let applied = tx
+            .query_row(
+                "SELECT 1 FROM migration_state WHERE key = 'imported_key_recovery_v1'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some();
+        if !applied {
+            let birthday: Option<i64> = tx.query_row(
+                "SELECT MIN(CASE WHEN birthday_height > 0 THEN birthday_height ELSE 1 END)
+                 FROM account_keys WHERE key_type = 'import_spend'",
+                [],
+                |row| row.get(0),
+            )?;
+            if let Some(birthday) = birthday {
+                let changed = tx.execute(
+                    "UPDATE spendability_state SET spendable = 0, rescan_required = 1,
+                     required_rescan_from_height = CASE
+                       WHEN required_rescan_from_height > 0 AND required_rescan_from_height < ?1
+                       THEN required_rescan_from_height ELSE ?1 END,
+                     key_import_generation = key_import_generation + 1,
+                     repair_queued = 0, repair_from_height = 0,
+                     reason_code = 'ERR_RESCAN_REQUIRED', updated_at = ?2 WHERE id = 1",
+                    params![birthday, chrono::Utc::now().to_rfc3339()],
+                )?;
+                if changed != 1 {
+                    return Err(Error::Storage(
+                        "Spendability state row is unavailable".into(),
+                    ));
+                }
+            }
+            tx.execute("INSERT INTO migration_state (key, value, updated_at) VALUES ('imported_key_recovery_v1', '1', ?1)", [chrono::Utc::now().timestamp()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Persist decoded spending keys and their historical replay requirement
+    /// together. Supports the legacy API's combined Sapling/Ironwood group.
+    pub fn import_spending_key_with_rescan(
+        &self,
+        key: &AccountKey,
+        rescan_reason_code: &str,
+    ) -> Result<i64> {
+        if key.id.is_some()
+            || key.key_type != KeyType::ImportSpend
+            || key.key_scope != KeyScope::Account
+            || !key.spendable
+            || key.birthday_height <= 0
+            || (key.sapling_extsk.is_none() && key.orchard_extsk.is_none())
+            || key.sapling_extsk.is_some() != key.sapling_dfvk.is_some()
+            || key.orchard_extsk.is_some() != key.orchard_fvk.is_some()
+        {
+            return Err(Error::Validation(
+                "Invalid spending-key import metadata".into(),
+            ));
+        }
+        let tx = self.db.conn().unchecked_transaction()?;
+        let mut imported = key.clone();
+        if let Some(existing) =
+            self.get_account_keys(key.account_id)?
+                .into_iter()
+                .find(|existing| {
+                    existing.sapling_extsk == key.sapling_extsk
+                        && ironwood_spending_material_matches(
+                            existing.orchard_extsk.as_deref(),
+                            key.orchard_extsk.as_deref(),
+                        )
+                })
+        {
+            imported.id = existing.id;
+            imported.key_type = existing.key_type;
+            imported.key_scope = existing.key_scope;
+            imported.encrypted_mnemonic = existing.encrypted_mnemonic;
+            imported.created_at = existing.created_at;
+            imported.label = existing.label.or(imported.label);
+            imported.orchard_extsk = existing.orchard_extsk;
+            if ironwood_viewing_material_matches(
+                existing.orchard_fvk.as_deref(),
+                imported.orchard_fvk.as_deref(),
+            ) {
+                imported.orchard_fvk = existing.orchard_fvk;
+            }
+            if existing.birthday_height > 0 {
+                imported.birthday_height = imported.birthday_height.min(existing.birthday_height);
+            }
+        }
+        let encrypted = self.encrypt_account_key_fields(&imported)?;
+        let id = self.upsert_account_key(&encrypted)?;
+        // Even a repeated import explicitly requests historical recovery. Never
+        // let a later request raise an earlier unfinished replay requirement.
+        let changed = tx.execute(
+            "UPDATE spendability_state SET spendable = 0, rescan_required = 1,
+             required_rescan_from_height = CASE
+               WHEN required_rescan_from_height > 0 AND required_rescan_from_height < ?1
+               THEN required_rescan_from_height ELSE ?1 END,
+             key_import_generation = key_import_generation + 1,
+             repair_queued = 0, repair_from_height = 0, reason_code = ?2, updated_at = ?3
+             WHERE id = 1",
+            params![
+                imported.birthday_height,
+                rescan_reason_code,
+                chrono::Utc::now().to_rfc3339()
+            ],
+        )?;
+        if changed != 1 {
+            return Err(Error::Storage(
+                "Spendability state row is unavailable".into(),
+            ));
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Atomically import a caller-verified spending key and its receive address.
+    ///
+    /// The key and address must already have been cryptographically validated by
+    /// the wallet service. This method supplies the storage guarantees that the
+    /// legacy two-step key/address APIs cannot provide: exact-key idempotency,
+    /// address ownership conflict detection, and a durable non-spendable marker
+    /// in the same transaction. If the connection already has an outer
+    /// transaction, this operation joins it and the outer caller owns rollback
+    /// after an error.
+    pub fn import_verified_spending_key(
+        &self,
+        key: &AccountKey,
+        address: &Address,
+        rescan_reason_code: &str,
+    ) -> Result<(i64, bool, i64, bool)> {
+        if key.id.is_some()
+            || key.key_type != KeyType::ImportSpend
+            || key.key_scope != KeyScope::Account
+            || !key.spendable
+            || key.birthday_height <= 0
+        {
+            return Err(Error::Validation(
+                "Invalid verified spending-key import metadata".to_string(),
+            ));
+        }
+        let sapling_only = key.sapling_extsk.is_some()
+            && key.sapling_dfvk.is_some()
+            && key.orchard_extsk.is_none()
+            && key.orchard_fvk.is_none();
+        let ironwood_only = key.orchard_extsk.is_some()
+            && key.orchard_fvk.is_some()
+            && key.sapling_extsk.is_none()
+            && key.sapling_dfvk.is_none();
+        if !sapling_only && !ironwood_only {
+            return Err(Error::Validation(
+                "A verified import must contain exactly one shielded-pool key".to_string(),
+            ));
+        }
+        if address.id.is_some()
+            || address.key_id.is_some()
+            || address.account_id != key.account_id
+            || address.diversifier_index_88.is_none()
+            || address.address_scope != AddressScope::External
+            || (sapling_only && address.address_type != AddressType::Sapling)
+            || (ironwood_only && address.address_type != AddressType::Ironwood)
+        {
+            return Err(Error::Validation(
+                "Invalid verified spending-key address metadata".to_string(),
+            ));
+        }
+
+        let conn = self.db.conn();
+        let owns_transaction = conn.is_autocommit();
+        if owns_transaction {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+        }
+
+        let result = (|| -> Result<(i64, bool, i64, bool)> {
+            let keys = self.get_account_keys(key.account_id)?;
+            let matching = keys.into_iter().find(|existing| {
+                if sapling_only {
+                    existing.sapling_extsk == key.sapling_extsk
+                } else {
+                    ironwood_spending_material_matches(
+                        existing.orchard_extsk.as_deref(),
+                        key.orchard_extsk.as_deref(),
+                    )
+                }
+            });
+
+            let (key_id, already_imported, effective_birthday, key_scan_changed) =
+                if let Some(mut existing) = matching {
+                    let key_id = existing.id.ok_or_else(|| {
+                        Error::Storage("Stored account key has no id".to_string())
+                    })?;
+                    let effective_birthday = if existing.birthday_height <= 0 {
+                        key.birthday_height
+                    } else {
+                        existing.birthday_height.min(key.birthday_height)
+                    };
+                    let mut changed = false;
+                    let mut scan_changed = false;
+                    if effective_birthday != existing.birthday_height {
+                        existing.birthday_height = effective_birthday;
+                        changed = true;
+                        scan_changed = true;
+                    }
+                    if existing.label.is_none() && key.label.is_some() {
+                        existing.label.clone_from(&key.label);
+                        changed = true;
+                    }
+                    if sapling_only && existing.sapling_dfvk != key.sapling_dfvk {
+                        existing.sapling_dfvk.clone_from(&key.sapling_dfvk);
+                        changed = true;
+                        scan_changed = true;
+                    }
+                    if ironwood_only
+                        && !ironwood_viewing_material_matches(
+                            existing.orchard_fvk.as_deref(),
+                            key.orchard_fvk.as_deref(),
+                        )
+                    {
+                        existing.orchard_fvk.clone_from(&key.orchard_fvk);
+                        changed = true;
+                        scan_changed = true;
+                    }
+                    if existing.key_type == KeyType::ImportSpend
+                        && (existing.key_scope != KeyScope::Account || !existing.spendable)
+                    {
+                        existing.key_scope = KeyScope::Account;
+                        existing.spendable = true;
+                        changed = true;
+                        scan_changed = true;
+                    }
+                    if changed {
+                        let encrypted = self.encrypt_account_key_fields(&existing)?;
+                        self.upsert_account_key(&encrypted)?;
+                    }
+                    (key_id, true, effective_birthday, scan_changed)
+                } else {
+                    let encrypted = self.encrypt_account_key_fields(key)?;
+                    let key_id = self.upsert_account_key(&encrypted)?;
+                    (key_id, false, key.birthday_height, true)
+                };
+
+            let mut verified_index_be = address.diversifier_index_88.ok_or_else(|| {
+                Error::Validation("Verified spending-key address has no ZIP-32 index".to_string())
+            })?;
+            verified_index_be.reverse();
+            let verified_index_be = verified_index_be.to_vec();
+
+            type ExistingVerifiedAddress = (i64, Option<i64>, i64, String, String, Option<Vec<u8>>);
+            let existing_address: Option<ExistingVerifiedAddress> = conn
+                .query_row(
+                    "SELECT account_id, key_id, diversifier_index, address_type, address_scope, diversifier_index_be FROM addresses WHERE address = ?1",
+                    [&address.address],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let address_exists = existing_address.is_some();
+            let expected_address_type = if sapling_only { "Sapling" } else { "Orchard" };
+            let (address_storage_changed, address_sequence) = if let Some((
+                account_id,
+                existing_key_id,
+                diversifier_index,
+                address_type,
+                address_scope,
+                existing_index_be,
+            )) = existing_address
+            {
+                if account_id != key.account_id || existing_key_id.is_some_and(|id| id != key_id) {
+                    return Err(Error::Validation(
+                        "Verified address is already assigned to another key".to_string(),
+                    ));
+                }
+                if existing_index_be
+                    .as_deref()
+                    .is_some_and(|stored| stored != verified_index_be.as_slice())
+                {
+                    return Err(Error::Validation(
+                        "Verified address has a conflicting ZIP-32 index".to_string(),
+                    ));
+                }
+                let storage_changed = existing_key_id != Some(key_id)
+                    || address_type != expected_address_type
+                    || address_scope != "external"
+                    || existing_index_be.is_none();
+                (storage_changed, diversifier_index)
+            } else {
+                let sequence = address::get_next_diversifier_index_for_scope_and_type(
+                    self,
+                    key.account_id,
+                    key_id,
+                    AddressScope::External,
+                    address.address_type,
+                )?;
+                (true, i64::from(sequence))
+            };
+
+            if address_storage_changed {
+                if address_exists {
+                    conn.execute(
+                        "UPDATE addresses SET account_id = ?1, key_id = ?2, address_type = ?3, address_scope = 'external', diversifier_index_be = ?4 WHERE address = ?5",
+                        params![
+                            key.account_id,
+                            key_id,
+                            expected_address_type,
+                            &verified_index_be,
+                            &address.address,
+                        ],
+                    )?;
+                } else {
+                    conn.execute(
+                        "INSERT INTO addresses (account_id, key_id, diversifier_index, address, address_type, label, created_at, color_tag, address_scope, diversifier_index_be) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'external', ?9)",
+                        params![
+                            key.account_id,
+                            key_id,
+                            address_sequence,
+                            &address.address,
+                            expected_address_type,
+                            &address.label,
+                            address.created_at,
+                            address.color_tag.as_u8() as i64,
+                            &verified_index_be,
+                        ],
+                    )?;
+                }
+            }
+
+            if key_scan_changed {
+                // A full replay from the imported key's birthday supersedes any
+                // narrower witness-repair range that was already queued. Merge
+                // with an earlier pending import so request order cannot raise
+                // the required replay floor.
+                let changed = conn.execute(
+                    r#"
+                    UPDATE spendability_state SET
+                        spendable = 0,
+                        rescan_required = 1,
+                        required_rescan_from_height = CASE
+                            WHEN required_rescan_from_height > 0
+                                 AND required_rescan_from_height < ?2
+                            THEN required_rescan_from_height
+                            ELSE ?2
+                        END,
+                        key_import_generation = key_import_generation + 1,
+                        repair_queued = 0,
+                        repair_from_height = 0,
+                        reason_code = ?1,
+                        updated_at = ?3
+                    WHERE id = 1
+                    "#,
+                    params![
+                        rescan_reason_code,
+                        effective_birthday,
+                        chrono::Utc::now().to_rfc3339()
+                    ],
+                )?;
+                if changed != 1 {
+                    return Err(Error::Storage(
+                        "Spendability state row is unavailable".to_string(),
+                    ));
+                }
+            }
+
+            let rescan_required = conn.query_row(
+                "SELECT rescan_required FROM spendability_state WHERE id = 1",
+                [],
+                |row| Ok(row.get::<_, i64>(0)? != 0),
+            )?;
+
+            Ok((
+                key_id,
+                already_imported,
+                effective_birthday,
+                rescan_required,
+            ))
+        })();
+
+        match result {
+            Ok(value) if owns_transaction => {
+                if let Err(error) = conn.execute_batch("COMMIT") {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(error.into());
+                }
+                Ok(value)
+            }
+            Ok(value) => Ok(value),
+            Err(error) => {
+                if owns_transaction {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Encrypt account key material before storage.
     pub fn encrypt_account_key_fields(&self, key: &AccountKey) -> Result<AccountKey> {
         Ok(AccountKey {
@@ -1611,11 +2946,20 @@ impl<'a> Repository<'a> {
             birthday_height: key.birthday_height,
             created_at: key.created_at,
             spendable: key.spendable,
-            sapling_extsk: self.encrypt_optional_blob(key.sapling_extsk.as_deref())?,
+            sapling_extsk: self.encrypt_optional_spending_blob_for_account(
+                key.account_id,
+                key.sapling_extsk.as_deref(),
+            )?,
             sapling_dfvk: self.encrypt_optional_blob(key.sapling_dfvk.as_deref())?,
-            orchard_extsk: self.encrypt_optional_blob(key.orchard_extsk.as_deref())?,
+            orchard_extsk: self.encrypt_optional_spending_blob_for_account(
+                key.account_id,
+                key.orchard_extsk.as_deref(),
+            )?,
             orchard_fvk: self.encrypt_optional_blob(key.orchard_fvk.as_deref())?,
-            encrypted_mnemonic: self.encrypt_optional_blob(key.encrypted_mnemonic.as_deref())?,
+            encrypted_mnemonic: self.encrypt_optional_spending_blob_for_account(
+                key.account_id,
+                key.encrypted_mnemonic.as_deref(),
+            )?,
         })
     }
 
@@ -1682,11 +3026,11 @@ impl<'a> Repository<'a> {
                 birthday_height,
                 created_at,
                 spendable: spendable_raw != 0,
-                sapling_extsk: self.decrypt_optional_blob(sapling_extsk)?,
+                sapling_extsk: self.reveal_optional_spending_blob(sapling_extsk)?,
                 sapling_dfvk: self.decrypt_optional_blob(sapling_dfvk)?,
-                orchard_extsk: self.decrypt_optional_blob(orchard_extsk)?,
+                orchard_extsk: self.reveal_optional_spending_blob(orchard_extsk)?,
                 orchard_fvk: self.decrypt_optional_blob(orchard_fvk)?,
-                encrypted_mnemonic: self.decrypt_optional_blob(encrypted_mnemonic)?,
+                encrypted_mnemonic: self.reveal_optional_spending_blob(encrypted_mnemonic)?,
             });
         }
 
@@ -1758,20 +3102,458 @@ impl<'a> Repository<'a> {
             birthday_height,
             created_at,
             spendable: spendable_raw != 0,
-            sapling_extsk: self.decrypt_optional_blob(sapling_extsk)?,
+            sapling_extsk: self.reveal_optional_spending_blob(sapling_extsk)?,
             sapling_dfvk: self.decrypt_optional_blob(sapling_dfvk)?,
-            orchard_extsk: self.decrypt_optional_blob(orchard_extsk)?,
+            orchard_extsk: self.reveal_optional_spending_blob(orchard_extsk)?,
             orchard_fvk: self.decrypt_optional_blob(orchard_fvk)?,
-            encrypted_mnemonic: self.decrypt_optional_blob(encrypted_mnemonic)?,
+            encrypted_mnemonic: self.reveal_optional_spending_blob(encrypted_mnemonic)?,
         }))
     }
 
-    /// Delete an account key by id.
-    pub fn delete_account_key(&self, key_id: i64) -> Result<()> {
-        self.db
-            .conn()
-            .execute("DELETE FROM account_keys WHERE id = ?1", [key_id])?;
+    /// Forget a separately imported spending key and its key-owned wallet data.
+    ///
+    /// The caller must first stop sync so its in-memory key inventory cannot
+    /// reinsert notes while this transaction is running. Chain trees and shared
+    /// transaction metadata belong to the wallet, not to one imported key.
+    pub fn remove_imported_spending_key(&self, account_id: i64, key_id: i64) -> Result<()> {
+        let tx = self.db.conn().unchecked_transaction()?;
+
+        let key = self
+            .get_account_key_by_id(key_id)?
+            .ok_or_else(|| Error::NotFound(format!("Imported key {key_id}")))?;
+        if key.account_id != account_id
+            || key.key_type != KeyType::ImportSpend
+            || key.key_scope != KeyScope::Account
+            || (key.sapling_extsk.is_none() && key.orchard_extsk.is_none())
+            || self
+                .get_seed_derived_account_keys(account_id)?
+                .iter()
+                .any(|metadata| metadata.key_id == key_id)
+        {
+            return Err(Error::Validation(
+                "Only a separately imported spending key can be removed".to_string(),
+            ));
+        }
+        let account_keys = self.get_account_keys(account_id)?;
+        if account_keys.iter().any(|other| {
+            other.id != Some(key_id)
+                && (key
+                    .sapling_extsk
+                    .as_ref()
+                    .is_some_and(|spending| other.sapling_extsk.as_ref() == Some(spending))
+                    || key.orchard_extsk.as_ref().is_some_and(|spending| {
+                        ironwood_spending_material_matches(
+                            Some(spending.as_slice()),
+                            other.orchard_extsk.as_deref(),
+                        )
+                    }))
+        }) {
+            return Err(Error::Validation(
+                "Another key group contains the same spending key".to_string(),
+            ));
+        }
+        let active_key_ids: HashSet<i64> = account_keys.iter().filter_map(|key| key.id).collect();
+
+        let sync = crate::SyncStateStorage::new(&self.db).load_sync_state()?;
+        let spendability = crate::SpendabilityStateStorage::new(&self.db).load_state()?;
+        if sync.local_height == 0
+            || sync.target_height == 0
+            || sync.local_height < sync.target_height
+            || sync.local_height < spendability.target_height
+            || spendability.anchor_height == 0
+            || spendability.validated_anchor_height < spendability.anchor_height
+            || spendability.rescan_required
+            || spendability.required_rescan_from_height != 0
+            || spendability.repair_queued
+            || spendability.sync_interrupted
+            || crate::ScanQueueStorage::new(&self.db)
+                .next_found_note_range()?
+                .is_some()
+        {
+            return Err(Error::Validation(
+                "Finish syncing and any required rescan before removing an imported key"
+                    .to_string(),
+            ));
+        }
+
+        // Outgoing intents are account scoped. While one can still confirm, its
+        // change may belong to this key even if all input notes are marked spent.
+        let mut expired_unconfirmed_txids = HashSet::new();
+        for intent in self.get_outgoing_transaction_intents(account_id)? {
+            if self.outgoing_transaction_is_confirmed(&intent.txid)? {
+                continue;
+            }
+            if intent.expiry_height == 0 || sync.local_height <= u64::from(intent.expiry_height) {
+                return Err(Error::Validation(
+                    "Wait for pending transactions to confirm or expire before removing a key"
+                        .to_string(),
+                ));
+            }
+            expired_unconfirmed_txids.insert(intent.txid.clone());
+            if let Some(reversed) = reverse_txid_hex(&intent.txid) {
+                expired_unconfirmed_txids.insert(reversed);
+            }
+        }
+
+        let address_owner_by_id: HashMap<i64, Option<i64>> = self
+            .get_all_addresses(account_id)?
+            .into_iter()
+            .filter_map(|address| address.id.map(|id| (id, address.key_id)))
+            .collect();
+        let target_address_ids: HashSet<i64> = address_owner_by_id
+            .iter()
+            .filter_map(|(id, owner)| (*owner == Some(key_id)).then_some(*id))
+            .collect();
+
+        let mut note_ids = Vec::new();
+        for note in self.get_account_notes(account_id)? {
+            let key_matches = note.key_id == Some(key_id);
+            let address_matches = note
+                .address_id
+                .is_some_and(|id| target_address_ids.contains(&id));
+            let belongs_to_key = key_matches || address_matches;
+            let known_other_owner = note
+                .key_id
+                .filter(|id| *id != key_id && active_key_ids.contains(id))
+                .or_else(|| {
+                    note.address_id
+                        .and_then(|id| address_owner_by_id.get(&id))
+                        .and_then(|owner| *owner)
+                        .filter(|id| *id != key_id && active_key_ids.contains(id))
+                })
+                .is_some();
+            if !note.spent && (belongs_to_key || !known_other_owner) {
+                return Err(Error::Validation(
+                    "This key may still control funds; move them and finish syncing before removal"
+                        .to_string(),
+                ));
+            }
+            if !belongs_to_key {
+                continue;
+            }
+            if note.spent && note.spent_txid.is_none() {
+                return Err(Error::Validation(
+                    "A spent note is missing its spending transaction; rescan before removing this key"
+                        .to_string(),
+                ));
+            }
+            if note
+                .spent_txid
+                .as_ref()
+                .is_some_and(|txid| expired_unconfirmed_txids.contains(&hex::encode(txid)))
+            {
+                return Err(Error::Validation(
+                    "Wait for an expired transaction to release its input notes before removing a key"
+                        .to_string(),
+                ));
+            }
+            if (address_matches && note.key_id.is_some_and(|id| id != key_id))
+                || (key_matches
+                    && note.address_id.is_some_and(|id| {
+                        address_owner_by_id
+                            .get(&id)
+                            .is_some_and(|owner| owner.is_some_and(|owner| owner != key_id))
+                    }))
+            {
+                return Err(Error::Validation(
+                    "A note has conflicting key and address ownership".to_string(),
+                ));
+            }
+            note_ids.push(
+                note.id.ok_or_else(|| {
+                    Error::Storage("Stored note has no row identifier".to_string())
+                })?,
+            );
+        }
+
+        for note_id in note_ids {
+            tx.execute("DELETE FROM notes WHERE id = ?1", [note_id])?;
+        }
+        // This connection does not enable SQLite foreign-key enforcement, so
+        // the schema's ON DELETE CASCADE does not clean these rows for us.
+        for address_id in target_address_ids {
+            tx.execute(
+                "DELETE FROM address_display_preferences WHERE address_id = ?1",
+                [address_id],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM addresses WHERE account_id = ?1 AND key_id = ?2",
+            params![account_id, key_id],
+        )?;
+        let deleted = tx.execute(
+            "DELETE FROM account_keys WHERE id = ?1 AND account_id = ?2 AND key_type = 'import_spend'",
+            params![key_id, account_id],
+        )?;
+        if deleted != 1 {
+            return Err(Error::Storage(
+                "Imported key changed during removal".to_string(),
+            ));
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Return whether bounded legacy Sapling account discovery has completed.
+    pub fn legacy_sapling_account_discovery_complete(&self) -> Result<bool> {
+        let value = self
+            .db
+            .conn()
+            .query_row(
+                "SELECT value FROM migration_state WHERE key = ?1",
+                [LEGACY_SAPLING_ACCOUNT_DISCOVERY_MARKER],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(value.as_deref() == Some("1"))
+    }
+
+    /// Mark bounded legacy Sapling account discovery complete or pending.
+    pub fn set_legacy_sapling_account_discovery_complete(&self, complete: bool) -> Result<()> {
+        if complete {
+            self.db.conn().execute(
+                "INSERT INTO migration_state (key, value, updated_at) VALUES (?1, '1', ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![
+                    LEGACY_SAPLING_ACCOUNT_DISCOVERY_MARKER,
+                    chrono::Utc::now().to_rfc3339()
+                ],
+            )?;
+        } else {
+            self.db.conn().execute(
+                "DELETE FROM migration_state WHERE key = ?1",
+                [LEGACY_SAPLING_ACCOUNT_DISCOVERY_MARKER],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Record the ZIP-32 provenance of a seed-derived shielded account key.
+    pub fn upsert_seed_derived_account_key(
+        &self,
+        key_id: i64,
+        account_id: i64,
+        derivation_index: u32,
+        is_discovery_candidate: bool,
+    ) -> Result<()> {
+        self.db.conn().execute(
+            "INSERT INTO seed_derived_account_keys (key_id, account_id, derivation_index, is_discovery_candidate) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(account_id, derivation_index) DO UPDATE SET key_id = excluded.key_id, is_discovery_candidate = excluded.is_discovery_candidate",
+            params![
+                key_id,
+                account_id,
+                i64::from(derivation_index),
+                i64::from(is_discovery_candidate)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load seed-derived shielded account provenance in derivation order.
+    pub fn get_seed_derived_account_keys(
+        &self,
+        account_id: i64,
+    ) -> Result<Vec<SeedDerivedAccountKey>> {
+        let mut stmt = self.db.conn().prepare(
+            "SELECT key_id, account_id, derivation_index, is_discovery_candidate FROM seed_derived_account_keys WHERE account_id = ?1 ORDER BY derivation_index",
+        )?;
+        let rows = stmt
+            .query_map([account_id], |row| {
+                let derivation_index = row.get::<_, i64>(2)?;
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    derivation_index,
+                    row.get::<_, i64>(3)? != 0,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        rows.into_iter()
+            .map(
+                |(key_id, account_id, derivation_index, is_discovery_candidate)| {
+                    Ok(SeedDerivedAccountKey {
+                        key_id,
+                        account_id,
+                        derivation_index: u32::try_from(derivation_index).map_err(|_| {
+                            Error::Storage(format!(
+                                "Invalid seed-derived account index {derivation_index}"
+                            ))
+                        })?,
+                        is_discovery_candidate,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    /// Persist a consecutive set of user-added seed accounts atomically.
+    ///
+    /// `expected_previous_index` makes the read/derive/write workflow safe
+    /// against two callers attempting to add the same "next" account. The
+    /// caller can re-read and retry if another writer won that race.
+    pub fn insert_seed_derived_accounts(
+        &self,
+        account_id: i64,
+        expected_previous_index: Option<u32>,
+        accounts: &[(u32, AccountKey)],
+    ) -> Result<Vec<i64>> {
+        if accounts.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.db.conn();
+        let owns_transaction = conn.is_autocommit();
+        if owns_transaction {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+        }
+
+        let result = (|| -> Result<Vec<i64>> {
+            let stored_previous = conn
+                .query_row(
+                    "SELECT MAX(derivation_index) FROM seed_derived_account_keys WHERE account_id = ?1",
+                    [account_id],
+                    |row| row.get::<_, Option<i64>>(0),
+                )?
+                .map(|index| {
+                    u32::try_from(index).map_err(|_| {
+                        Error::Storage(format!(
+                            "Invalid seed-derived account index {index}"
+                        ))
+                    })
+                })
+                .transpose()?;
+            if stored_previous != expected_previous_index {
+                return Err(Error::Storage(
+                    "Seed account sequence changed while accounts were being prepared; retry the operation"
+                        .to_string(),
+                ));
+            }
+
+            let expected_first = expected_previous_index.unwrap_or(0).saturating_add(1);
+            let mut key_ids = Vec::with_capacity(accounts.len());
+            for (offset, (derivation_index, key)) in accounts.iter().enumerate() {
+                let expected_index = expected_first
+                    .checked_add(offset as u32)
+                    .ok_or_else(|| Error::Storage("ZIP-32 account index overflow".to_string()))?;
+                if *derivation_index != expected_index || key.account_id != account_id {
+                    return Err(Error::Storage(
+                        "Seed accounts must be consecutive and belong to the target wallet"
+                            .to_string(),
+                    ));
+                }
+
+                let key_id = self.upsert_account_key(key)?;
+                self.upsert_seed_derived_account_key(key_id, account_id, *derivation_index, false)?;
+                key_ids.push(key_id);
+            }
+            conn.execute(
+                "INSERT INTO migration_state (key, value, updated_at) VALUES (?1, '1', ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![SEED_KEY_SCAN_REPLAY_MARKER, chrono::Utc::now().to_rfc3339()],
+            )?;
+            Ok(key_ids)
+        })();
+
+        match result {
+            Ok(key_ids) if owns_transaction => {
+                if let Err(error) = conn.execute_batch("COMMIT") {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(error.into());
+                }
+                Ok(key_ids)
+            }
+            Ok(key_ids) => Ok(key_ids),
+            Err(error) => {
+                if owns_transaction {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Finalize lookahead keys after a successful scan.
+    ///
+    /// Keys that matched any historical note become durable seed-derived
+    /// accounts. Unmatched candidates are removed so they add no cost to later
+    /// incremental or cached rescans.
+    pub fn finalize_legacy_sapling_account_discovery(
+        &self,
+        account_id: i64,
+    ) -> Result<SeedAccountDiscoveryFinalization> {
+        if self.legacy_sapling_account_discovery_complete()? {
+            return Ok(SeedAccountDiscoveryFinalization::default());
+        }
+        let metadata = self.get_seed_derived_account_keys(account_id)?;
+        // An absent marker on an existing wallet means discovery has never
+        // been prepared. A tip-only sync must not convert that into a claim
+        // that historical accounts were scanned.
+        if metadata.is_empty() {
+            return Ok(SeedAccountDiscoveryFinalization::default());
+        }
+        let candidates = metadata
+            .into_iter()
+            .filter(|metadata| metadata.is_discovery_candidate)
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            self.set_legacy_sapling_account_discovery_complete(true)?;
+            return Ok(SeedAccountDiscoveryFinalization::default());
+        }
+
+        let used_key_ids = self
+            .get_account_notes(account_id)?
+            .into_iter()
+            .filter_map(|note| note.key_id)
+            .collect::<HashSet<_>>();
+        let conn = self.db.conn();
+        let owns_transaction = conn.is_autocommit();
+        if owns_transaction {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+        }
+
+        let result = (|| -> Result<SeedAccountDiscoveryFinalization> {
+            let mut outcome = SeedAccountDiscoveryFinalization::default();
+            for candidate in candidates {
+                if used_key_ids.contains(&candidate.key_id) {
+                    conn.execute(
+                        "UPDATE seed_derived_account_keys SET is_discovery_candidate = 0 WHERE key_id = ?1",
+                        [candidate.key_id],
+                    )?;
+                    outcome.retained += 1;
+                    outcome.highest_used_index = Some(
+                        outcome
+                            .highest_used_index
+                            .map_or(candidate.derivation_index, |current| {
+                                current.max(candidate.derivation_index)
+                            }),
+                    );
+                } else {
+                    conn.execute(
+                        "DELETE FROM seed_derived_account_keys WHERE key_id = ?1",
+                        [candidate.key_id],
+                    )?;
+                    conn.execute("DELETE FROM account_keys WHERE id = ?1", [candidate.key_id])?;
+                    outcome.retired += 1;
+                }
+            }
+            self.set_legacy_sapling_account_discovery_complete(true)?;
+            Ok(outcome)
+        })();
+
+        match result {
+            Ok(outcome) if owns_transaction => {
+                if let Err(error) = conn.execute_batch("COMMIT") {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(error.into());
+                }
+                Ok(outcome)
+            }
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                if owns_transaction {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Get unspent notes as `SelectableNote` (for transaction building).
@@ -1794,7 +3576,8 @@ impl<'a> Repository<'a> {
         address_ids_filter: Option<Vec<i64>>,
     ) -> Result<Vec<pirate_core::selection::SelectableNote>> {
         use orchard::note::{
-            Note as OrchardNote, RandomSeed as OrchardRandomSeed, Rho as OrchardRho,
+            Note as OrchardNote, NoteVersion as OrchardNoteVersion,
+            RandomSeed as OrchardRandomSeed, Rho as OrchardRho,
         };
         use orchard::value::NoteValue as OrchardNoteValue;
         use orchard::Address as OrchardAddress;
@@ -1998,7 +3781,7 @@ impl<'a> Repository<'a> {
                     sn.note = Some(note);
                     result.push(sn);
                 }
-                crate::models::NoteType::Orchard => {
+                crate::models::NoteType::Ironwood => {
                     let (address_bytes, rho_bytes, rseed_bytes) =
                         match n.note.as_deref().and_then(parse_orchard_note_bytes) {
                             Some(data) => data,
@@ -2041,7 +3824,11 @@ impl<'a> Repository<'a> {
                     };
                     let note_value = OrchardNoteValue::from_raw(value);
                     let note: OrchardNote = match Option::from(OrchardNote::from_parts(
-                        address, note_value, rho, rseed,
+                        address,
+                        note_value,
+                        rho,
+                        rseed,
+                        OrchardNoteVersion::V3,
                     )) {
                         Some(value) => value,
                         None => {
@@ -2050,7 +3837,7 @@ impl<'a> Repository<'a> {
                         }
                     };
 
-                    let mut sn = SelectableNote::new_orchard(
+                    let mut sn = SelectableNote::new_ironwood(
                         value,
                         n.commitment.clone(),
                         n.height as u64,
@@ -2074,8 +3861,8 @@ impl<'a> Repository<'a> {
                             continue;
                         }
                     };
-                    sn.orchard_position = Some(position);
-                    sn.orchard_note = Some(note);
+                    sn.ironwood_position = Some(position);
+                    sn.ironwood_note = Some(note);
                     result.push(sn);
                 }
             }
@@ -2149,6 +3936,27 @@ impl<'a> Repository<'a> {
             return Ok(notes);
         }
 
+        // Record why otherwise selectable notes are outside the history window.
+        // Counts/heights are enough for diagnosis; no note identifiers are logged.
+        let before_birthday = notes
+            .iter()
+            .filter(|note| note.height < wallet_birthday)
+            .count();
+        let after_anchor = notes
+            .iter()
+            .filter(|note| note.height > anchor_height)
+            .count();
+        if before_birthday > 0 || after_anchor > 0 {
+            pirate_core::debug_log::append_line_fmt(format_args!(
+                r#"{{"id":"log_note_height_filter","timestamp":{},"message":"Notes outside spend history window","data":{{"wallet_birthday":{},"anchor_height":{},"candidate_count":{},"before_birthday":{},"after_anchor":{}}}}}"#,
+                chrono::Utc::now().timestamp_millis(),
+                wallet_birthday,
+                anchor_height,
+                notes.len(),
+                before_birthday,
+                after_anchor,
+            ));
+        }
         // Keep only notes at/below anchor and at/above wallet birthday.
         notes.retain(|note| note.height <= anchor_height && note.height >= wallet_birthday);
         if notes.is_empty() {
@@ -2161,7 +3969,7 @@ impl<'a> Repository<'a> {
         // - keep deterministic wallet-birthday + fixed-anchor constraints
         notes.retain(|note| match note.note_type {
             pirate_core::selection::NoteType::Sapling => note.sapling_position.is_some(),
-            pirate_core::selection::NoteType::Orchard => note.orchard_position.is_some(),
+            pirate_core::selection::NoteType::Ironwood => note.ironwood_position.is_some(),
         });
         if notes.is_empty() {
             return Ok(notes);
@@ -2174,8 +3982,8 @@ impl<'a> Repository<'a> {
                 pirate_core::selection::NoteType::Sapling => note
                     .sapling_position
                     .and_then(|position| i64::try_from(position).ok()),
-                pirate_core::selection::NoteType::Orchard => note
-                    .orchard_position
+                pirate_core::selection::NoteType::Ironwood => note
+                    .ironwood_position
                     .and_then(|position| i64::try_from(position).ok()),
             };
             let Some(position_i64) = note_position_i64 else {
@@ -2188,7 +3996,7 @@ impl<'a> Repository<'a> {
                 pirate_core::selection::NoteType::Sapling => {
                     sapling_shard_indices.insert(shard_index);
                 }
-                pirate_core::selection::NoteType::Orchard => {
+                pirate_core::selection::NoteType::Ironwood => {
                     orchard_shard_indices.insert(shard_index);
                 }
             }
@@ -2200,7 +4008,7 @@ impl<'a> Repository<'a> {
             &sapling_shard_indices,
         )?;
         let blocked_orchard_shards = self.load_blocked_shard_ranges(
-            crate::models::NoteType::Orchard,
+            crate::models::NoteType::Ironwood,
             anchor_height_i64,
             wallet_birthday_i64,
             &orchard_shard_indices,
@@ -2212,8 +4020,8 @@ impl<'a> Repository<'a> {
                 pirate_core::selection::NoteType::Sapling => note
                     .sapling_position
                     .and_then(|position| i64::try_from(position).ok()),
-                pirate_core::selection::NoteType::Orchard => note
-                    .orchard_position
+                pirate_core::selection::NoteType::Ironwood => note
+                    .ironwood_position
                     .and_then(|position| i64::try_from(position).ok()),
             };
             let Some(note_position_i64) = note_position_i64 else {
@@ -2226,7 +4034,7 @@ impl<'a> Repository<'a> {
                 pirate_core::selection::NoteType::Sapling => {
                     blocked_sapling_shards.contains_key(&shard_index)
                 }
-                pirate_core::selection::NoteType::Orchard => {
+                pirate_core::selection::NoteType::Ironwood => {
                     blocked_orchard_shards.contains_key(&shard_index)
                 }
             };
@@ -2261,7 +4069,8 @@ impl<'a> Repository<'a> {
     /// gates and repair ranges.
     pub fn get_wallet_birthday_height(&self, account_id: i64) -> Result<Option<u64>> {
         let birthday_i64: Option<i64> = self.db.conn().query_row(
-            "SELECT MIN(birthday_height) FROM account_keys WHERE account_id = ?1 AND birthday_height > 0",
+            "SELECT MIN(CASE WHEN birthday_height > 0 THEN birthday_height ELSE 1 END)
+             FROM account_keys WHERE account_id = ?1",
             params![account_id],
             |row| row.get(0),
         )?;
@@ -2325,7 +4134,7 @@ impl<'a> Repository<'a> {
                 crate::models::NoteType::Sapling => {
                     sapling_shard_indices.insert(shard_index);
                 }
-                crate::models::NoteType::Orchard => {
+                crate::models::NoteType::Ironwood => {
                     orchard_shard_indices.insert(shard_index);
                 }
             }
@@ -2337,7 +4146,7 @@ impl<'a> Repository<'a> {
             &sapling_shard_indices,
         )?;
         let blocked_orchard_shards = self.load_blocked_shard_ranges(
-            crate::models::NoteType::Orchard,
+            crate::models::NoteType::Ironwood,
             anchor_height_i64,
             birthday_i64,
             &orchard_shard_indices,
@@ -2365,7 +4174,7 @@ impl<'a> Repository<'a> {
             if !missing_note_material && note_position_i64.is_some() {
                 let note_pool = match note.note_type {
                     crate::models::NoteType::Sapling => 0u8,
-                    crate::models::NoteType::Orchard => 1u8,
+                    crate::models::NoteType::Ironwood => 1u8,
                 };
                 if let Ok(output_index) = u32::try_from(note.output_index) {
                     anchor_candidates.push((
@@ -2384,7 +4193,7 @@ impl<'a> Repository<'a> {
                         crate::models::NoteType::Sapling => {
                             blocked_sapling_shards.get(&shard_index)
                         }
-                        crate::models::NoteType::Orchard => {
+                        crate::models::NoteType::Ironwood => {
                             blocked_orchard_shards.get(&shard_index)
                         }
                     };
@@ -2409,7 +4218,7 @@ impl<'a> Repository<'a> {
                     crate::models::NoteType::Sapling => {
                         result.sapling_missing = result.sapling_missing.saturating_add(1);
                     }
-                    crate::models::NoteType::Orchard => {
+                    crate::models::NoteType::Ironwood => {
                         result.orchard_missing = result.orchard_missing.saturating_add(1);
                     }
                 }
@@ -2421,7 +4230,7 @@ impl<'a> Repository<'a> {
                     crate::models::NoteType::Sapling => {
                         result.sapling_missing = result.sapling_missing.saturating_add(1);
                     }
-                    crate::models::NoteType::Orchard => {
+                    crate::models::NoteType::Ironwood => {
                         result.orchard_missing = result.orchard_missing.saturating_add(1);
                     }
                 }
@@ -2429,7 +4238,7 @@ impl<'a> Repository<'a> {
                 if let Some(position_i64) = note_position_i64 {
                     let shard_table = match note.note_type {
                         crate::models::NoteType::Sapling => "sapling_note_shards",
-                        crate::models::NoteType::Orchard => "orchard_note_shards",
+                        crate::models::NoteType::Ironwood => "orchard_note_shards",
                     };
                     if let Some(shard_index) = self.shard_index_from_position(position_i64) {
                         let mut shard_stmt = self.db.conn().prepare(&format!(
@@ -2490,7 +4299,7 @@ impl<'a> Repository<'a> {
                 for note in &anchor_ready {
                     let note_pool = match note.note_type {
                         pirate_core::selection::NoteType::Sapling => 0u8,
-                        pirate_core::selection::NoteType::Orchard => 1u8,
+                        pirate_core::selection::NoteType::Ironwood => 1u8,
                     };
                     ready_keys.insert((note.txid.clone(), note.output_index, note_pool));
                 }
@@ -2500,6 +4309,8 @@ impl<'a> Repository<'a> {
                 let mut earliest_missing_height = anchor_height;
                 let mut derived_range_start: Option<u64> = None;
                 let mut derived_range_end: Option<u64> = None;
+                let mut earliest_missing_sapling_position: Option<i64> = None;
+                let mut earliest_missing_orchard_position: Option<i64> = None;
                 for (txid, output_index, note_pool, note_height, note_position_i64) in
                     &anchor_candidates
                 {
@@ -2515,9 +4326,17 @@ impl<'a> Repository<'a> {
                             }
                         }
                         if let Some(position_i64) = note_position_i64 {
+                            let earliest_position = match *note_pool {
+                                0 => &mut earliest_missing_sapling_position,
+                                _ => &mut earliest_missing_orchard_position,
+                            };
+                            *earliest_position = Some(
+                                earliest_position
+                                    .map_or(*position_i64, |current| current.min(*position_i64)),
+                            );
                             let note_type = match *note_pool {
                                 0 => crate::models::NoteType::Sapling,
-                                _ => crate::models::NoteType::Orchard,
+                                _ => crate::models::NoteType::Ironwood,
                             };
                             if let Some((range_start, range_end_exclusive)) =
                                 self.tree_shard_height_range_for_position(note_type, *position_i64)?
@@ -2539,10 +4358,16 @@ impl<'a> Repository<'a> {
                 if missing_sapling + missing_orchard > 0 {
                     result.sapling_missing = result.sapling_missing.saturating_add(missing_sapling);
                     result.orchard_missing = result.orchard_missing.saturating_add(missing_orchard);
-                    let range_start = derived_range_start
+                    let requested_range_start = derived_range_start
                         .unwrap_or(earliest_missing_height)
                         .max(birthday)
                         .max(1);
+                    let range_start = self.witness_repair_replay_start(
+                        requested_range_start,
+                        birthday,
+                        earliest_missing_sapling_position,
+                        earliest_missing_orchard_position,
+                    )?;
                     let range_end = derived_range_end
                         .unwrap_or_else(|| anchor_height.saturating_add(1))
                         .min(anchor_height.saturating_add(1))
@@ -2665,6 +4490,23 @@ impl<'a> Repository<'a> {
         address::get_current_diversifier_index_for_scope(self, account_id, key_id, scope)
     }
 
+    /// Get the current diversifier index for one address pool and scope.
+    pub fn get_current_diversifier_index_for_scope_and_type(
+        &self,
+        account_id: i64,
+        key_id: i64,
+        scope: crate::models::AddressScope,
+        address_type: crate::models::AddressType,
+    ) -> Result<u32> {
+        address::get_current_diversifier_index_for_scope_and_type(
+            self,
+            account_id,
+            key_id,
+            scope,
+            address_type,
+        )
+    }
+
     /// Get the current diversifier index for external (receive) addresses.
     pub fn get_current_diversifier_index(&self, account_id: i64, key_id: i64) -> Result<u32> {
         self.get_current_diversifier_index_for_scope(
@@ -2685,6 +4527,23 @@ impl<'a> Repository<'a> {
     ) -> Result<u32> {
         let current = self.get_current_diversifier_index_for_scope(account_id, key_id, scope)?;
         Ok(current.saturating_add(1))
+    }
+
+    /// Get the next diversifier index for one address pool and scope.
+    pub fn get_next_diversifier_index_for_scope_and_type(
+        &self,
+        account_id: i64,
+        key_id: i64,
+        scope: crate::models::AddressScope,
+        address_type: crate::models::AddressType,
+    ) -> Result<u32> {
+        address::get_next_diversifier_index_for_scope_and_type(
+            self,
+            account_id,
+            key_id,
+            scope,
+            address_type,
+        )
     }
 
     /// Get the next diversifier index for external (receive) addresses.
@@ -2716,6 +4575,36 @@ impl<'a> Repository<'a> {
         address::upsert_address(self, address)
     }
 
+    /// Repairs ownership metadata after the caller proves it with a full viewing key.
+    pub fn repair_address_ownership(&self, address: &Address) -> Result<()> {
+        address::repair_address_ownership(self, address)
+    }
+
+    /// Atomically allocates the next diversifier index for a key group, scope,
+    /// and shielded pool, then persists whatever `build` derives - see
+    /// `address::allocate_next_diversified_address` for why this needs to
+    /// be one transaction rather than a separate read + write.
+    pub fn allocate_next_diversified_address<F>(
+        &self,
+        account_id: i64,
+        key_id: i64,
+        scope: crate::models::AddressScope,
+        address_type: crate::models::AddressType,
+        build: F,
+    ) -> Result<Address>
+    where
+        F: FnOnce(u32, [u8; 11]) -> Result<Address>,
+    {
+        address::allocate_next_diversified_address(
+            self,
+            account_id,
+            key_id,
+            scope,
+            address_type,
+            build,
+        )
+    }
+
     /// Get address by address string.
     pub fn get_address_by_string(&self, account_id: i64, address: &str) -> Result<Option<Address>> {
         address::get_address_by_string(self, account_id, address)
@@ -2730,6 +4619,25 @@ impl<'a> Repository<'a> {
         scope: crate::models::AddressScope,
     ) -> Result<Option<Address>> {
         address::get_address_by_index_for_scope(self, account_id, key_id, diversifier_index, scope)
+    }
+
+    /// Get an address by diversifier index, scope, and shielded pool.
+    pub fn get_address_by_index_for_scope_and_type(
+        &self,
+        account_id: i64,
+        key_id: i64,
+        diversifier_index: u32,
+        scope: crate::models::AddressScope,
+        address_type: crate::models::AddressType,
+    ) -> Result<Option<Address>> {
+        address::get_address_by_index_for_scope_and_type(
+            self,
+            account_id,
+            key_id,
+            diversifier_index,
+            scope,
+            address_type,
+        )
     }
 
     /// Get external address by diversifier index for a key group.
@@ -2777,6 +4685,34 @@ impl<'a> Repository<'a> {
         address::update_address_color_tag(self, account_id, address, color_tag)
     }
 
+    /// Get user-managed display preferences for an account's addresses.
+    pub fn get_address_display_preferences(
+        &self,
+        account_id: i64,
+    ) -> Result<Vec<AddressDisplayPreference>> {
+        address::get_address_display_preferences(self, account_id)
+    }
+
+    /// Pin or unpin an address in wallet interfaces.
+    pub fn set_address_pinned(
+        &self,
+        account_id: i64,
+        address_id: i64,
+        is_pinned: bool,
+    ) -> Result<()> {
+        address::set_address_pinned(self, account_id, address_id, is_pinned)
+    }
+
+    /// Archive or restore an address in wallet interfaces.
+    pub fn set_address_archived(
+        &self,
+        account_id: i64,
+        address_id: i64,
+        is_archived: bool,
+    ) -> Result<()> {
+        address::set_address_archived(self, account_id, address_id, is_archived)
+    }
+
     /// Get transaction history for an account
     ///
     /// Aggregates notes by transaction to determine send/receive and net amounts.
@@ -2799,7 +4735,7 @@ impl<'a> Repository<'a> {
         &self,
         account_id: i64,
         limit: Option<u32>,
-        _current_height: u64,
+        current_height: u64,
         _min_depth: u64,
         split_transfers: bool,
     ) -> Result<Vec<TransactionRecord>> {
@@ -2855,9 +4791,14 @@ impl<'a> Repository<'a> {
             received_external: i64,
             received_internal: i64,
             sent: i64,
+            intent_amount: Option<i64>,
+            intent_fee: Option<u64>,
+            intent_broadcast_at: Option<i64>,
+            intent_expiry_height: Option<u32>,
             memo: Option<Vec<u8>>,
             saw_internal: bool,
             saw_unknown_scope: bool,
+            qortal_unknown_scope: bool,
         }
 
         impl TxAggregate {
@@ -2867,9 +4808,14 @@ impl<'a> Repository<'a> {
                     received_external: 0,
                     received_internal: 0,
                     sent: 0,
+                    intent_amount: None,
+                    intent_fee: None,
+                    intent_broadcast_at: None,
+                    intent_expiry_height: None,
                     memo: None,
                     saw_internal: false,
                     saw_unknown_scope: false,
+                    qortal_unknown_scope: false,
                 }
             }
         }
@@ -2903,7 +4849,7 @@ impl<'a> Repository<'a> {
             }
 
             let note_type = match note_type_str.as_str() {
-                "Orchard" => crate::models::NoteType::Orchard,
+                "Orchard" => crate::models::NoteType::Ironwood,
                 _ => crate::models::NoteType::Sapling,
             };
             let txid_bytes = self.decrypt_blob(&enc_txid)?;
@@ -2968,6 +4914,9 @@ impl<'a> Repository<'a> {
                 if address_id.is_none() {
                     entry.saw_unknown_scope = true;
                 }
+                if address_id.and_then(|id| address_scopes.get(&id)).is_none() {
+                    entry.qortal_unknown_scope = true;
+                }
                 if address_scope == crate::models::AddressScope::Internal {
                     entry.saw_internal = true;
                 }
@@ -3002,6 +4951,28 @@ impl<'a> Repository<'a> {
 
                 entry.sent = entry.sent.saturating_add(value); // total_sent
             }
+        }
+
+        for intent in self.get_outgoing_transaction_intents(account_id)? {
+            let intent_amount = i64::try_from(intent.amount).map_err(|_| {
+                Error::Storage("Stored outgoing amount exceeds history range".to_string())
+            })?;
+            let aggregate_txid = if tx_map.contains_key(&intent.txid) {
+                intent.txid.clone()
+            } else if let Some(reversed) =
+                reverse_txid_hex(&intent.txid).filter(|reversed| tx_map.contains_key(reversed))
+            {
+                reversed
+            } else {
+                intent.txid.clone()
+            };
+            let entry = tx_map
+                .entry(aggregate_txid)
+                .or_insert_with(|| TxAggregate::new(0));
+            entry.intent_amount = Some(intent_amount);
+            entry.intent_fee = Some(intent.fee);
+            entry.intent_broadcast_at = Some(intent.broadcast_at);
+            entry.intent_expiry_height = (intent.expiry_height > 0).then_some(intent.expiry_height);
         }
 
         let txid_keys: Vec<String> = tx_map.keys().cloned().collect();
@@ -3086,6 +5057,7 @@ impl<'a> Repository<'a> {
             } else {
                 direct_timestamp.or(alt_timestamp)
             }
+            .or(entry.intent_broadcast_at)
             .unwrap_or_else(|| chrono::Utc::now().timestamp());
 
             let direct_fee = fee_map.get(&txid).copied().unwrap_or(0);
@@ -3093,17 +5065,75 @@ impl<'a> Repository<'a> {
                 .as_ref()
                 .and_then(|alt| fee_map.get(alt).copied())
                 .unwrap_or(0);
-            let stored_fee = direct_fee.max(alt_fee);
+            let stored_fee = direct_fee
+                .max(alt_fee)
+                .max(entry.intent_fee.unwrap_or_default());
             let fee = if stored_fee == 0 && entry.sent > 0 && net_amount < 0 {
                 DEFAULT_FEE
             } else {
                 stored_fee
             };
             let fee_i64 = i64::try_from(fee).unwrap_or(i64::MAX);
-            let outgoing_amount = entry
+            let chain_outgoing_amount = entry
                 .sent
                 .saturating_sub(entry.received_internal)
                 .saturating_sub(fee_i64);
+            let outgoing_amount = entry.intent_amount.unwrap_or(chain_outgoing_amount);
+            let has_outgoing = entry.sent > 0 || entry.intent_amount.is_some();
+            // The display amount mixes intent totals (fee excluded) with net
+            // wallet changes (fee included). Keep the separate accounting value
+            // while the source information is still available. Unconfirmed
+            // change, unknown address scope, and inferred fees are insufficient
+            // to manufacture an exact outgoing metadata value.
+            let outgoing_value = if entry.height > 0
+                && entry.sent > 0
+                && !entry.qortal_unknown_scope
+                && stored_fee > 0
+            {
+                entry
+                    .sent
+                    .checked_sub(entry.received_internal)
+                    .and_then(|value| value.checked_sub(i64::try_from(stored_fee).ok()?))
+                    .and_then(|value| u64::try_from(value).ok())
+                    .filter(|value| {
+                        entry
+                            .intent_amount
+                            .is_none_or(|intent| *value <= intent as u64)
+                    })
+            } else {
+                None
+            };
+            // A restored wallet usually has no compact-block fee. Expose the
+            // conventional fee only as an estimate, never as an exact amount.
+            let outgoing_before_fee = if entry.height > 0
+                && entry.sent > 0
+                && !entry.qortal_unknown_scope
+                && entry.intent_amount.is_none()
+            {
+                entry
+                    .sent
+                    .checked_sub(entry.received_internal)
+                    .and_then(|value| u64::try_from(value).ok())
+            } else {
+                None
+            };
+            let outgoing_value_estimate = if entry.height > 0
+                && entry.sent > 0
+                && !entry.qortal_unknown_scope
+                && stored_fee == 0
+            {
+                entry
+                    .sent
+                    .checked_sub(entry.received_internal)
+                    .and_then(|value| value.checked_sub(DEFAULT_FEE as i64))
+                    .and_then(|value| u64::try_from(value).ok())
+            } else {
+                None
+            };
+            let expired = entry.height <= 0
+                && entry
+                    .intent_expiry_height
+                    .is_some_and(|height| current_height > u64::from(height));
 
             let can_split = split_transfers
                 && entry.received_external > 0
@@ -3111,7 +5141,7 @@ impl<'a> Repository<'a> {
                 && entry.saw_internal
                 && !entry.saw_unknown_scope;
             let self_transfer = split_transfers
-                && entry.sent > 0
+                && has_outgoing
                 && entry.received_external > 0
                 && entry.received_internal == 0
                 && !entry.saw_unknown_scope
@@ -3151,34 +5181,83 @@ impl<'a> Repository<'a> {
                     height: entry.height,
                     timestamp,
                     amount: -outgoing_amount,
+                    has_outgoing,
+                    outgoing_value,
+                    outgoing_value_estimate,
+                    outgoing_before_fee,
+                    outgoing_scope_known: entry.height > 0 && !entry.qortal_unknown_scope,
+                    stored_fee: (stored_fee > 0).then_some(stored_fee),
                     fee,
                     memo: memo.clone(),
+                    expired,
+                    expiry_height: entry.intent_expiry_height,
                 });
                 transactions.push(TransactionRecord {
                     txid,
                     height: entry.height,
                     timestamp,
                     amount: entry.received_external,
+                    has_outgoing: false,
+                    outgoing_value: None,
+                    outgoing_value_estimate: None,
+                    outgoing_before_fee: None,
+                    outgoing_scope_known: false,
+                    stored_fee: None,
                     fee: 0,
                     memo,
+                    expired: false,
+                    expiry_height: None,
                 });
             } else if self_transfer {
-                let transfer_amount = entry.received_external;
+                let transfer_amount = entry.intent_amount.unwrap_or(entry.received_external);
                 transactions.push(TransactionRecord {
                     txid: txid.clone(),
                     height: entry.height,
                     timestamp,
                     amount: -transfer_amount,
+                    has_outgoing,
+                    outgoing_value,
+                    outgoing_value_estimate,
+                    outgoing_before_fee,
+                    outgoing_scope_known: entry.height > 0 && !entry.qortal_unknown_scope,
+                    stored_fee: (stored_fee > 0).then_some(stored_fee),
                     fee,
                     memo: memo.clone(),
+                    expired,
+                    expiry_height: entry.intent_expiry_height,
                 });
                 transactions.push(TransactionRecord {
                     txid,
                     height: entry.height,
                     timestamp,
                     amount: transfer_amount,
+                    has_outgoing: false,
+                    outgoing_value: None,
+                    outgoing_value_estimate: None,
+                    outgoing_before_fee: None,
+                    outgoing_scope_known: false,
+                    stored_fee: None,
                     fee: 0,
                     memo,
+                    expired: false,
+                    expiry_height: None,
+                });
+            } else if entry.intent_amount.is_some() {
+                transactions.push(TransactionRecord {
+                    txid,
+                    height: entry.height,
+                    timestamp,
+                    amount: -outgoing_amount,
+                    has_outgoing,
+                    outgoing_value,
+                    outgoing_value_estimate,
+                    outgoing_before_fee,
+                    outgoing_scope_known: entry.height > 0 && !entry.qortal_unknown_scope,
+                    stored_fee: (stored_fee > 0).then_some(stored_fee),
+                    fee,
+                    memo,
+                    expired,
+                    expiry_height: entry.intent_expiry_height,
                 });
             } else {
                 transactions.push(TransactionRecord {
@@ -3186,8 +5265,16 @@ impl<'a> Repository<'a> {
                     height: entry.height,
                     timestamp,
                     amount: net_amount,
+                    has_outgoing,
+                    outgoing_value,
+                    outgoing_value_estimate,
+                    outgoing_before_fee,
+                    outgoing_scope_known: entry.height > 0 && !entry.qortal_unknown_scope,
+                    stored_fee: (stored_fee > 0).then_some(stored_fee),
                     fee,
                     memo,
+                    expired: false,
+                    expiry_height: None,
                 });
             }
         }
@@ -3238,10 +5325,21 @@ impl<'a> Repository<'a> {
             }
         });
 
-        // Sort by height descending (newest first), then by txid and amount
+        // Pending entries are actionable current state, so keep them above the
+        // confirmed chain history. Within each group, retain deterministic
+        // newest-first ordering.
         transactions.sort_by(|a, b| {
-            b.height
-                .cmp(&a.height)
+            let a_pending = a.height <= 0 && !a.expired;
+            let b_pending = b.height <= 0 && !b.expired;
+            b_pending
+                .cmp(&a_pending)
+                .then_with(|| {
+                    if (a_pending && b_pending) || (a.expired && b.expired) {
+                        b.timestamp.cmp(&a.timestamp)
+                    } else {
+                        b.height.cmp(&a.height)
+                    }
+                })
                 .then_with(|| b.txid.cmp(&a.txid))
                 .then_with(|| b.amount.cmp(&a.amount))
         });
@@ -3334,7 +5432,7 @@ impl<'a> Repository<'a> {
             .query_map([], |row| {
                 let note_type_str: String = row.get::<_, String>(2)?;
                 let note_type = match note_type_str.as_str() {
-                    "Orchard" => crate::models::NoteType::Orchard,
+                    "Orchard" => crate::models::NoteType::Ironwood,
                     _ => crate::models::NoteType::Sapling,
                 };
 
@@ -3465,7 +5563,7 @@ impl<'a> Repository<'a> {
             .query_map([], |row| {
                 let note_type_str: String = row.get::<_, String>(2)?;
                 let note_type = match note_type_str.as_str() {
-                    "Orchard" => crate::models::NoteType::Orchard,
+                    "Orchard" => crate::models::NoteType::Ironwood,
                     _ => crate::models::NoteType::Sapling,
                 };
                 Ok((
@@ -3710,7 +5808,7 @@ impl<'a> Repository<'a> {
             }
 
             let row_note_type = match note_type_str.as_str() {
-                "Orchard" => NoteType::Orchard,
+                "Orchard" => NoteType::Ironwood,
                 _ => NoteType::Sapling,
             };
 
@@ -3779,7 +5877,7 @@ impl<'a> Repository<'a> {
 
             let note_type_str = match note_type {
                 NoteType::Sapling => "Sapling",
-                NoteType::Orchard => "Orchard",
+                NoteType::Ironwood => "Orchard",
             };
             let encrypted_nullifier = self.encrypt_blob(nullifier)?;
             let encrypted_spending_txid = self.encrypt_blob(spending_txid)?;
@@ -3837,7 +5935,7 @@ impl<'a> Repository<'a> {
             }
 
             let note_type = match note_type_str.as_str() {
-                "Orchard" => NoteType::Orchard,
+                "Orchard" => NoteType::Ironwood,
                 _ => NoteType::Sapling,
             };
 
@@ -3864,11 +5962,11 @@ impl<'a> Repository<'a> {
         out.sort_by(|a, b| {
             let a_ty = match a.0 {
                 NoteType::Sapling => 0u8,
-                NoteType::Orchard => 1u8,
+                NoteType::Ironwood => 1u8,
             };
             let b_ty = match b.0 {
                 NoteType::Sapling => 0u8,
-                NoteType::Orchard => 1u8,
+                NoteType::Ironwood => 1u8,
             };
             a_ty.cmp(&b_ty)
                 .then_with(|| a.1.cmp(&b.1))
@@ -3924,7 +6022,7 @@ impl<'a> Repository<'a> {
             }
 
             let note_type = match note_type_str.as_str() {
-                "Orchard" => NoteType::Orchard,
+                "Orchard" => NoteType::Ironwood,
                 _ => NoteType::Sapling,
             };
 
@@ -3983,7 +6081,7 @@ impl<'a> Repository<'a> {
             }
 
             let note_type = match note_type_str.as_str() {
-                "Orchard" => NoteType::Orchard,
+                "Orchard" => NoteType::Ironwood,
                 _ => NoteType::Sapling,
             };
 
@@ -4057,7 +6155,7 @@ impl<'a> Repository<'a> {
             }
 
             let row_note_type = match note_type_str.as_str() {
-                "Orchard" => NoteType::Orchard,
+                "Orchard" => NoteType::Ironwood,
                 _ => NoteType::Sapling,
             };
             let row_nullifier = self.decrypt_blob(&enc_nullifier)?;
@@ -4401,10 +6499,11 @@ impl<'a> Repository<'a> {
         }
     }
 
-    /// Get all notes for a transaction (by txid) with decrypted fields
-    /// Note: Since all fields are encrypted, we decrypt all notes and filter in memory for privacy
-    pub fn get_notes_by_txid(&self, account_id: i64, txid: &[u8]) -> Result<Vec<NoteRecord>> {
-        // Since fields are encrypted, we need to decrypt all and filter
+    fn get_account_notes_matching_outputs(
+        &self,
+        account_id: i64,
+        outputs: Option<&HashSet<(Vec<u8>, i64, NoteType)>>,
+    ) -> Result<Vec<NoteRecord>> {
         let mut stmt = self.db.conn().prepare(
             "SELECT id, account_id, note_type, value, nullifier, commitment, spent, height, txid, output_index, spent_txid, diversifier, note, position, memo, address_id, key_id FROM notes",
         )?;
@@ -4413,7 +6512,7 @@ impl<'a> Repository<'a> {
             .query_map([], |row| {
                 let note_type_str: String = row.get::<_, String>(2)?;
                 let note_type = match note_type_str.as_str() {
-                    "Orchard" => crate::models::NoteType::Orchard,
+                    "Orchard" => crate::models::NoteType::Ironwood,
                     _ => crate::models::NoteType::Sapling,
                 };
 
@@ -4439,7 +6538,7 @@ impl<'a> Repository<'a> {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        // Decrypt all notes and filter by account_id and txid
+        // Account IDs are encrypted, so account filtering happens after decryption.
         let mut decrypted_notes = Vec::new();
         for (
             id,
@@ -4463,30 +6562,221 @@ impl<'a> Repository<'a> {
         {
             let decrypted_account_id = self.decrypt_int64(&enc_account_id)?;
             let decrypted_txid = self.decrypt_blob(&enc_txid)?;
+            let decrypted_output_index = self.decrypt_int64(&enc_output_index)?;
 
-            // Filter by search criteria
-            if decrypted_account_id == account_id && decrypted_txid == txid {
-                decrypted_notes.push(NoteRecord {
-                    id: Some(id),
-                    account_id: decrypted_account_id,
-                    key_id: self.decrypt_optional_int64(enc_key_id)?,
-                    note_type,
-                    value: self.decrypt_int64(&enc_value)?,
-                    nullifier: self.decrypt_blob(&enc_nullifier)?,
-                    commitment: self.decrypt_blob(&enc_commitment)?,
-                    spent: self.decrypt_bool(&enc_spent)?,
-                    height: self.decrypt_int64(&enc_height)?,
-                    txid: decrypted_txid,
-                    output_index: self.decrypt_int64(&enc_output_index)?,
-                    address_id: self.decrypt_optional_int64(enc_address_id)?,
-                    spent_txid: self.decrypt_optional_blob(enc_spent_txid)?,
-                    diversifier: self.decrypt_optional_blob(enc_diversifier)?,
-                    note: self.decrypt_optional_blob(enc_note)?,
-                    position: self.decrypt_optional_int64(enc_position)?,
-                    memo: self.decrypt_optional_blob(enc_memo)?,
-                });
+            if decrypted_account_id != account_id
+                || outputs.is_some_and(|outputs| {
+                    !outputs.contains(&(decrypted_txid.clone(), decrypted_output_index, note_type))
+                })
+            {
+                continue;
+            }
+
+            decrypted_notes.push(NoteRecord {
+                id: Some(id),
+                account_id: decrypted_account_id,
+                key_id: self.decrypt_optional_int64(enc_key_id)?,
+                note_type,
+                value: self.decrypt_int64(&enc_value)?,
+                nullifier: self.decrypt_blob(&enc_nullifier)?,
+                commitment: self.decrypt_blob(&enc_commitment)?,
+                spent: self.decrypt_bool(&enc_spent)?,
+                height: self.decrypt_int64(&enc_height)?,
+                txid: decrypted_txid,
+                output_index: decrypted_output_index,
+                address_id: self.decrypt_optional_int64(enc_address_id)?,
+                spent_txid: self.decrypt_optional_blob(enc_spent_txid)?,
+                diversifier: self.decrypt_optional_blob(enc_diversifier)?,
+                note: self.decrypt_optional_blob(enc_note)?,
+                position: self.decrypt_optional_int64(enc_position)?,
+                memo: self.decrypt_optional_blob(enc_memo)?,
+            });
+        }
+
+        Ok(decrypted_notes)
+    }
+
+    pub(crate) fn get_account_notes(&self, account_id: i64) -> Result<Vec<NoteRecord>> {
+        self.get_account_notes_matching_outputs(account_id, None)
+    }
+
+    /// Validate encrypted notes, keys, and addresses for an account without
+    /// mutating them.
+    ///
+    /// Destructive maintenance such as a rescan can call this before opening a
+    /// write transaction, ensuring an authentication failure is reported while
+    /// all existing chain and wallet state is still intact.
+    pub fn validate_account_encryption(&self, account_id: i64) -> Result<()> {
+        self.get_account_notes(account_id)?;
+        self.get_account_keys(account_id)?;
+        self.get_all_addresses(account_id)?;
+        self.list_unlinked_spend_nullifiers_with_txid(account_id)?;
+        Ok(())
+    }
+
+    /// Return prior marked-note positions that may be used as conservative
+    /// optimization hints during a rescan.
+    ///
+    /// Callers must not treat these positions as chain truth. Their only safe
+    /// use is to choose leaf-backed processing instead of subtree-root grafting.
+    pub fn get_historical_note_positions(&self, account_id: i64) -> Result<Vec<(NoteType, u64)>> {
+        let mut stmt = self.db.conn().prepare(
+            "SELECT account_id, note_type, position FROM notes WHERE position IS NOT NULL",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut positions = Vec::new();
+        for (encrypted_account_id, note_type, encrypted_position) in rows {
+            if self.decrypt_int64(&encrypted_account_id)? != account_id {
+                continue;
+            }
+            let Ok(position) = u64::try_from(self.decrypt_int64(&encrypted_position)?) else {
+                continue;
+            };
+            positions.push((
+                if note_type == "Orchard" {
+                    NoteType::Ironwood
+                } else {
+                    NoteType::Sapling
+                },
+                position,
+            ));
+        }
+        Ok(positions)
+    }
+
+    /// Return one canonical historical record for every received shielded output.
+    ///
+    /// Duplicate database rows produced by interrupted or repeated scans are folded by
+    /// `(txid, pool, output_index)`. The encrypted notes table is decrypted exactly once.
+    pub fn get_canonical_received_notes(&self, account_id: i64) -> Result<Vec<ReceivedNoteRecord>> {
+        let notes = self.get_account_notes(account_id)?;
+        let mut txid_lookup_keys = HashSet::new();
+        for note in &notes {
+            if note.txid.is_empty() {
+                continue;
+            }
+            txid_lookup_keys.insert(hex::encode(&note.txid));
+            txid_lookup_keys.insert(txid_hex_from_bytes(&note.txid));
+        }
+        let mut txid_lookup_keys = txid_lookup_keys.into_iter().collect::<Vec<_>>();
+        txid_lookup_keys.sort_unstable();
+
+        let heights = self.get_transaction_heights(&txid_lookup_keys)?;
+        let timestamps = self.get_transaction_timestamps(&txid_lookup_keys)?;
+        let mut canonical = HashMap::<(String, NoteType, i64), ReceivedNoteRecord>::new();
+
+        for note in notes {
+            if note.txid.is_empty() || !note_value_is_valid(note.value) {
+                continue;
+            }
+
+            let raw_txid = hex::encode(&note.txid);
+            let reversed_txid = txid_hex_from_bytes(&note.txid);
+            let raw_height = heights.get(&raw_txid).copied().unwrap_or(0);
+            let reversed_height = heights.get(&reversed_txid).copied().unwrap_or(0);
+            let raw_timestamp = timestamps.get(&raw_txid).copied();
+            let reversed_timestamp = timestamps.get(&reversed_txid).copied();
+            let raw_known = heights.contains_key(&raw_txid) || raw_timestamp.is_some();
+            let reversed_known =
+                heights.contains_key(&reversed_txid) || reversed_timestamp.is_some();
+
+            // Notes normally store txids in internal byte order while transaction metadata
+            // uses the unreversed hex. Legacy databases may contain the opposite orientation.
+            let metadata_uses_raw = match (raw_known, reversed_known) {
+                (true, false) => true,
+                (false, true) => false,
+                (true, true) => {
+                    (raw_height, raw_timestamp.is_some())
+                        >= (reversed_height, reversed_timestamp.is_some())
+                }
+                (false, false) => true,
+            };
+            let (txid, timestamp) = if metadata_uses_raw {
+                (reversed_txid, raw_timestamp.or(reversed_timestamp))
+            } else {
+                (raw_txid, reversed_timestamp.or(raw_timestamp))
+            };
+            let key = (txid.clone(), note.note_type, note.output_index);
+            let candidate = ReceivedNoteRecord {
+                txid,
+                note_type: note.note_type,
+                output_index: note.output_index,
+                value: note.value,
+                height: note.height.max(raw_height).max(reversed_height),
+                timestamp,
+                address_id: note.address_id,
+                note: note.note,
+            };
+
+            if let Some(existing) = canonical.get_mut(&key) {
+                if existing.value != candidate.value {
+                    return Err(crate::Error::Validation(format!(
+                        "Conflicting values for received output {} {:?} {}",
+                        existing.txid, existing.note_type, existing.output_index
+                    )));
+                }
+                if let (Some(existing_id), Some(candidate_id)) =
+                    (existing.address_id, candidate.address_id)
+                {
+                    if existing_id != candidate_id {
+                        return Err(crate::Error::Validation(format!(
+                            "Conflicting addresses for received output {} {:?} {}",
+                            existing.txid, existing.note_type, existing.output_index
+                        )));
+                    }
+                }
+                existing.height = existing.height.max(candidate.height);
+                if existing.timestamp.is_none() {
+                    existing.timestamp = candidate.timestamp;
+                }
+                if existing.address_id.is_none() {
+                    existing.address_id = candidate.address_id;
+                }
+                if existing.note.is_none() {
+                    existing.note = candidate.note;
+                }
+            } else {
+                canonical.insert(key, candidate);
             }
         }
+
+        let mut received = canonical.into_values().collect::<Vec<_>>();
+        received.sort_by(|a, b| {
+            let a_unconfirmed = a.height <= 0;
+            let b_unconfirmed = b.height <= 0;
+            let a_pool = match a.note_type {
+                NoteType::Sapling => 0u8,
+                NoteType::Ironwood => 1u8,
+            };
+            let b_pool = match b.note_type {
+                NoteType::Sapling => 0u8,
+                NoteType::Ironwood => 1u8,
+            };
+            b_unconfirmed
+                .cmp(&a_unconfirmed)
+                .then_with(|| b.height.cmp(&a.height))
+                .then_with(|| b.timestamp.cmp(&a.timestamp))
+                .then_with(|| b.txid.cmp(&a.txid))
+                .then_with(|| a_pool.cmp(&b_pool))
+                .then_with(|| a.output_index.cmp(&b.output_index))
+        });
+        Ok(received)
+    }
+
+    /// Get all notes for a transaction (by txid) with decrypted fields.
+    ///
+    /// Since fields are encrypted, all account notes are decrypted before filtering.
+    pub fn get_notes_by_txid(&self, account_id: i64, txid: &[u8]) -> Result<Vec<NoteRecord>> {
+        let mut decrypted_notes = self.get_account_notes(account_id)?;
+        decrypted_notes.retain(|note| note.txid == txid);
 
         // Sort by output_index
         decrypted_notes.sort_by_key(|n| n.output_index);
@@ -4566,6 +6856,42 @@ mod tests {
         Database::open(file.path(), &key, master_key).unwrap()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn insert_received_note(
+        repo: &Repository<'_>,
+        account_id: i64,
+        txid: Vec<u8>,
+        note_type: NoteType,
+        output_index: i64,
+        value: i64,
+        height: i64,
+        address_id: Option<i64>,
+        note_bytes: Option<Vec<u8>>,
+        spent: bool,
+        tag: u8,
+    ) {
+        repo.insert_note(&NoteRecord {
+            id: None,
+            account_id,
+            key_id: None,
+            note_type,
+            value,
+            nullifier: vec![tag; 32],
+            commitment: vec![tag.wrapping_add(1); 32],
+            spent,
+            height,
+            txid,
+            output_index,
+            address_id,
+            spent_txid: spent.then(|| vec![tag.wrapping_add(2); 32]),
+            diversifier: None,
+            note: note_bytes,
+            position: None,
+            memo: None,
+        })
+        .unwrap();
+    }
+
     fn insert_spendable_account_key(
         repo: &Repository,
         account_id: i64,
@@ -4588,6 +6914,1108 @@ mod tests {
         };
         let encrypted = repo.encrypt_account_key_fields(&key).unwrap();
         repo.upsert_account_key(&encrypted).unwrap()
+    }
+
+    fn verified_sapling_import(account_id: i64, tag: u8, birthday_height: i64) -> AccountKey {
+        AccountKey {
+            id: None,
+            account_id,
+            key_type: KeyType::ImportSpend,
+            key_scope: KeyScope::Account,
+            label: Some("Recovered Sapling key".to_string()),
+            birthday_height,
+            created_at: 1,
+            spendable: true,
+            sapling_extsk: Some(vec![tag; 169]),
+            sapling_dfvk: Some(vec![tag.wrapping_add(1); 128]),
+            orchard_extsk: None,
+            orchard_fvk: None,
+            encrypted_mnemonic: None,
+        }
+    }
+
+    fn verified_sapling_address(account_id: i64, value: &str) -> Address {
+        Address {
+            id: None,
+            key_id: None,
+            account_id,
+            diversifier_index: 0,
+            diversifier_index_88: Some([2; 11]),
+            address: value.to_string(),
+            address_type: AddressType::Sapling,
+            label: None,
+            created_at: 1,
+            color_tag: ColorTag::None,
+            address_scope: AddressScope::External,
+        }
+    }
+
+    fn verified_ironwood_import(account_id: i64, tag: u8, birthday_height: i64) -> AccountKey {
+        let extsk = IronwoodExtendedSpendingKey::master(&[tag; 32])
+            .unwrap()
+            .derive_account(141, 0)
+            .unwrap();
+        AccountKey {
+            id: None,
+            account_id,
+            key_type: KeyType::ImportSpend,
+            key_scope: KeyScope::Account,
+            label: Some("Recovered Ironwood key".to_string()),
+            birthday_height,
+            created_at: 1,
+            spendable: true,
+            sapling_extsk: None,
+            sapling_dfvk: None,
+            orchard_extsk: Some(extsk.to_bytes()),
+            orchard_fvk: Some(extsk.to_extended_fvk().to_bytes()),
+            encrypted_mnemonic: None,
+        }
+    }
+
+    fn with_historical_ironwood_parent_tag(mut key: AccountKey) -> AccountKey {
+        let mut extsk =
+            IronwoodExtendedSpendingKey::from_bytes(key.orchard_extsk.as_deref().unwrap()).unwrap();
+        // Simulate an old export whose ancestry label differs while every
+        // authority and derivation byte remains identical.
+        extsk.parent_fvk_tag = if extsk.parent_fvk_tag == [0x55; 4] {
+            [0xaa; 4]
+        } else {
+            [0x55; 4]
+        };
+        key.orchard_extsk = Some(extsk.to_bytes());
+        key.orchard_fvk = Some(extsk.to_extended_fvk().to_bytes());
+        key
+    }
+
+    fn verified_ironwood_address(account_id: i64, value: &str) -> Address {
+        Address {
+            id: None,
+            key_id: None,
+            account_id,
+            diversifier_index: 3,
+            diversifier_index_88: Some([3; 11]),
+            address: value.to_string(),
+            address_type: AddressType::Ironwood,
+            label: None,
+            created_at: 1,
+            color_tag: ColorTag::None,
+            address_scope: AddressScope::External,
+        }
+    }
+
+    fn mark_key_removal_ready(db: &Database) {
+        db.conn()
+            .execute_batch(
+                "UPDATE sync_state SET local_height = 300, target_height = 300 WHERE id = 1;
+                 UPDATE spendability_state SET spendable = 1, rescan_required = 0,
+                   required_rescan_from_height = 0, target_height = 300,
+                   anchor_height = 290, validated_anchor_height = 290,
+                   repair_queued = 0, sync_interrupted = 0, reason_code = 'OK'
+                 WHERE id = 1;",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn ironwood_material_matching_ignores_only_the_parent_tag() {
+        let corrected = verified_ironwood_import(1, 0x33, 1);
+        let historical = with_historical_ironwood_parent_tag(corrected.clone());
+        assert!(ironwood_spending_material_matches(
+            corrected.orchard_extsk.as_deref(),
+            historical.orchard_extsk.as_deref(),
+        ));
+        assert!(ironwood_viewing_material_matches(
+            corrected.orchard_fvk.as_deref(),
+            historical.orchard_fvk.as_deref(),
+        ));
+        let different = verified_ironwood_import(1, 0x34, 1);
+        assert!(!ironwood_spending_material_matches(
+            corrected.orchard_extsk.as_deref(),
+            different.orchard_extsk.as_deref(),
+        ));
+        assert!(!ironwood_viewing_material_matches(
+            corrected.orchard_fvk.as_deref(),
+            different.orchard_fvk.as_deref(),
+        ));
+        let mut changed_derivation = corrected.clone();
+        changed_derivation.orchard_extsk.as_mut().unwrap()[9] ^= 1;
+        changed_derivation.orchard_fvk.as_mut().unwrap()[9] ^= 1;
+        assert!(!ironwood_spending_material_matches(
+            corrected.orchard_extsk.as_deref(),
+            changed_derivation.orchard_extsk.as_deref(),
+        ));
+        assert!(!ironwood_viewing_material_matches(
+            corrected.orchard_fvk.as_deref(),
+            changed_derivation.orchard_fvk.as_deref(),
+        ));
+        assert!(!ironwood_spending_material_matches(
+            Some(&[1; 10]),
+            Some(&[1; 10])
+        ));
+        assert!(!ironwood_viewing_material_matches(
+            Some(&[1; 10]),
+            Some(&[1; 10])
+        ));
+        assert!(!ironwood_spending_material_matches(
+            None,
+            corrected.orchard_extsk.as_deref()
+        ));
+        assert!(!ironwood_viewing_material_matches(
+            None,
+            corrected.orchard_fvk.as_deref()
+        ));
+    }
+
+    #[test]
+    fn ironwood_parent_tag_change_preserves_ordinary_import_identity() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Ironwood ancestry import".into(),
+                created_at: 1,
+            })
+            .unwrap();
+        let corrected = verified_ironwood_import(account_id, 0x35, 500);
+        let historical = with_historical_ironwood_parent_tag(corrected.clone());
+        let first_id = repo
+            .import_spending_key_with_rescan(&historical, "ERR_RESCAN_REQUIRED")
+            .unwrap();
+        let second_id = repo
+            .import_spending_key_with_rescan(&corrected, "ERR_RESCAN_REQUIRED")
+            .unwrap();
+        assert_eq!(first_id, second_id);
+        let stored = repo.get_account_key_by_id(first_id).unwrap().unwrap();
+        assert_eq!(stored.orchard_extsk, historical.orchard_extsk);
+        assert_eq!(stored.orchard_fvk, historical.orchard_fvk);
+        assert_eq!(repo.get_account_keys(account_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ironwood_parent_tag_change_keeps_verified_import_ready() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Ironwood ancestry verified import".into(),
+                created_at: 1,
+            })
+            .unwrap();
+        let corrected = verified_ironwood_import(account_id, 0x36, 500);
+        let historical = with_historical_ironwood_parent_tag(corrected.clone());
+        let address = verified_ironwood_address(account_id, "pirate1ancestry-import");
+        let first = repo
+            .import_verified_spending_key(&historical, &address, "ERR_RESCAN_REQUIRED")
+            .unwrap();
+        mark_key_removal_ready(&db);
+        let before = crate::SpendabilityStateStorage::new(&db)
+            .load_state()
+            .unwrap();
+        let second = repo
+            .import_verified_spending_key(&corrected, &address, "ERR_RESCAN_REQUIRED")
+            .unwrap();
+        assert_eq!(first.0, second.0);
+        assert!(second.1);
+        assert!(!second.3);
+        let stored = repo.get_account_key_by_id(first.0).unwrap().unwrap();
+        assert_eq!(stored.orchard_extsk, historical.orchard_extsk);
+        assert_eq!(stored.orchard_fvk, historical.orchard_fvk);
+        assert_eq!(repo.get_account_keys(account_id).unwrap().len(), 1);
+        let after = crate::SpendabilityStateStorage::new(&db)
+            .load_state()
+            .unwrap();
+        assert!(after.spendable);
+        assert!(!after.rescan_required);
+        assert_eq!(before.key_import_generation, after.key_import_generation);
+    }
+
+    #[test]
+    fn ironwood_parent_tag_change_cannot_bypass_duplicate_removal_guard() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Ironwood ancestry duplicate".into(),
+                created_at: 1,
+            })
+            .unwrap();
+        let corrected = verified_ironwood_import(account_id, 0x37, 1);
+        let historical = with_historical_ironwood_parent_tag(corrected.clone());
+        let historical_id = repo
+            .upsert_account_key(&repo.encrypt_account_key_fields(&historical).unwrap())
+            .unwrap();
+        repo.upsert_account_key(&repo.encrypt_account_key_fields(&corrected).unwrap())
+            .unwrap();
+        mark_key_removal_ready(&db);
+        let error = repo
+            .remove_imported_spending_key(account_id, historical_id)
+            .unwrap_err();
+        assert!(error.to_string().contains("same spending key"));
+        assert_eq!(repo.get_account_keys(account_id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn removing_imported_key_cleans_its_spent_notes_and_addresses_only() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Removal".into(),
+                created_at: 1,
+            })
+            .unwrap();
+        let seed_id = insert_spendable_account_key(&repo, account_id, 1);
+        let imported = verified_ironwood_import(account_id, 0x32, 1);
+        let imported_id = repo
+            .upsert_account_key(&repo.encrypt_account_key_fields(&imported).unwrap())
+            .unwrap();
+        let mut address = verified_ironwood_address(account_id, "ironwood-removal-test");
+        address.key_id = Some(imported_id);
+        repo.upsert_address(&address).unwrap();
+        let address_id = repo
+            .get_address_by_string(account_id, &address.address)
+            .unwrap()
+            .unwrap()
+            .id
+            .unwrap();
+        repo.set_address_pinned(account_id, address_id, true)
+            .unwrap();
+        assert_eq!(
+            db.conn()
+                .query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        insert_received_note(
+            &repo,
+            account_id,
+            vec![0x51; 32],
+            NoteType::Ironwood,
+            0,
+            12,
+            100,
+            Some(address_id),
+            None,
+            true,
+            0x61,
+        );
+        let mut note = repo.get_account_notes(account_id).unwrap().remove(0);
+        note.key_id = Some(imported_id);
+        repo.update_note_by_id(&note).unwrap();
+
+        // A second key and its transaction metadata must survive removal.
+        repo.upsert_transaction(&hex::encode([0x88; 32]), 200, 1, 0)
+            .unwrap();
+        mark_key_removal_ready(&db);
+        repo.remove_imported_spending_key(account_id, imported_id)
+            .unwrap();
+        assert!(repo.get_account_key_by_id(imported_id).unwrap().is_none());
+        assert!(repo.get_account_key_by_id(seed_id).unwrap().is_some());
+        assert!(repo
+            .get_addresses_by_key(account_id, imported_id)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM address_display_preferences WHERE address_id = ?1",
+                    [address_id],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+        assert!(repo.get_account_notes(account_id).unwrap().is_empty());
+        assert_eq!(
+            repo.get_transaction_heights(&[hex::encode([0x88; 32])])
+                .unwrap()
+                .values()
+                .next()
+                .copied(),
+            Some(200)
+        );
+    }
+
+    #[test]
+    fn removing_imported_key_rejects_unspent_and_unattributed_notes() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Removal".into(),
+                created_at: 1,
+            })
+            .unwrap();
+        let imported = verified_sapling_import(account_id, 0x32, 1);
+        let imported_id = repo
+            .upsert_account_key(&repo.encrypt_account_key_fields(&imported).unwrap())
+            .unwrap();
+        mark_key_removal_ready(&db);
+
+        // A legacy note without a key or address cannot be proven unrelated.
+        insert_received_note(
+            &repo,
+            account_id,
+            vec![0x52; 32],
+            NoteType::Sapling,
+            0,
+            12,
+            100,
+            None,
+            None,
+            false,
+            0x62,
+        );
+        assert!(repo
+            .remove_imported_spending_key(account_id, imported_id)
+            .is_err());
+        let mut note = repo.get_account_notes(account_id).unwrap().remove(0);
+        note.key_id = Some(imported_id);
+        repo.update_note_by_id(&note).unwrap();
+        assert!(repo
+            .remove_imported_spending_key(account_id, imported_id)
+            .is_err());
+        assert!(repo.get_account_key_by_id(imported_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn removing_imported_key_requires_sync_and_rejects_seed_keys() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Removal".into(),
+                created_at: 1,
+            })
+            .unwrap();
+        let seed_id = insert_spendable_account_key(&repo, account_id, 1);
+        let imported = verified_sapling_import(account_id, 0x32, 1);
+        let imported_id = repo
+            .upsert_account_key(&repo.encrypt_account_key_fields(&imported).unwrap())
+            .unwrap();
+        assert!(repo
+            .remove_imported_spending_key(account_id, imported_id)
+            .is_err());
+        mark_key_removal_ready(&db);
+        assert!(repo
+            .remove_imported_spending_key(account_id, seed_id)
+            .is_err());
+        assert!(repo
+            .remove_imported_spending_key(account_id + 1, imported_id)
+            .is_err());
+        // Restored ZIP-32 accounts may be stored as import_spend, but their
+        // provenance says they belong to the recovery phrase.
+        repo.upsert_seed_derived_account_key(imported_id, account_id, 1, false)
+            .unwrap();
+        assert!(repo
+            .remove_imported_spending_key(account_id, imported_id)
+            .is_err());
+        assert!(repo.get_account_key_by_id(imported_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn removing_imported_key_rejects_pending_outgoing_transaction() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Removal".into(),
+                created_at: 1,
+            })
+            .unwrap();
+        let imported = verified_sapling_import(account_id, 0x32, 1);
+        let imported_id = repo
+            .upsert_account_key(&repo.encrypt_account_key_fields(&imported).unwrap())
+            .unwrap();
+        mark_key_removal_ready(&db);
+        repo.upsert_outgoing_transaction_intent(
+            account_id,
+            &hex::encode([0x99; 32]),
+            10,
+            1,
+            1,
+            320,
+        )
+        .unwrap();
+        assert!(repo
+            .remove_imported_spending_key(account_id, imported_id)
+            .is_err());
+        assert!(repo.get_account_key_by_id(imported_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn removing_imported_key_rejects_unresolved_spent_note() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Removal".into(),
+                created_at: 1,
+            })
+            .unwrap();
+        let imported = verified_sapling_import(account_id, 0x32, 1);
+        let imported_id = repo
+            .upsert_account_key(&repo.encrypt_account_key_fields(&imported).unwrap())
+            .unwrap();
+        insert_received_note(
+            &repo,
+            account_id,
+            vec![0x53; 32],
+            NoteType::Sapling,
+            0,
+            12,
+            100,
+            None,
+            None,
+            true,
+            0x63,
+        );
+        let mut note = repo.get_account_notes(account_id).unwrap().remove(0);
+        note.key_id = Some(imported_id);
+        note.spent_txid = None;
+        repo.update_note_by_id(&note).unwrap();
+        mark_key_removal_ready(&db);
+        assert!(repo
+            .remove_imported_spending_key(account_id, imported_id)
+            .is_err());
+        assert!(repo.get_account_key_by_id(imported_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn legacy_import_replay_migration_runs_once_and_survives_completion() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Legacy import".into(),
+                created_at: 1,
+            })
+            .unwrap();
+        let key = verified_sapling_import(account_id, 0x31, 400);
+        repo.upsert_account_key(&repo.encrypt_account_key_fields(&key).unwrap())
+            .unwrap();
+        repo.ensure_imported_key_replay_migration().unwrap();
+        let pending = crate::SpendabilityStateStorage::new(&db)
+            .load_state()
+            .unwrap();
+        assert_eq!(pending.required_rescan_from_height, 400);
+        assert!(pending.rescan_required);
+        repo.ensure_imported_key_replay_migration().unwrap();
+        assert_eq!(
+            crate::SpendabilityStateStorage::new(&db)
+                .load_state()
+                .unwrap()
+                .key_import_generation,
+            pending.key_import_generation
+        );
+        db.conn().execute("UPDATE spendability_state SET rescan_required = 0, required_rescan_from_height = 0 WHERE id = 1", []).unwrap();
+        repo.ensure_imported_key_replay_migration().unwrap();
+        assert!(
+            !crate::SpendabilityStateStorage::new(&db)
+                .load_state()
+                .unwrap()
+                .rescan_required
+        );
+    }
+
+    #[test]
+    fn spending_key_import_keeps_both_pools_and_the_earliest_replay() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Import".into(),
+                created_at: 1,
+            })
+            .unwrap();
+        let mut key = verified_sapling_import(account_id, 0x31, 500);
+        let ironwood = verified_ironwood_import(account_id, 0x41, 500);
+        key.orchard_extsk = ironwood.orchard_extsk;
+        key.orchard_fvk = ironwood.orchard_fvk;
+        let first = repo
+            .import_spending_key_with_rescan(&key, "ERR_RESCAN_REQUIRED")
+            .unwrap();
+        key.birthday_height = 400;
+        assert_eq!(
+            repo.import_spending_key_with_rescan(&key, "ERR_RESCAN_REQUIRED")
+                .unwrap(),
+            first
+        );
+        key.birthday_height = 900;
+        assert_eq!(
+            repo.import_spending_key_with_rescan(&key, "ERR_RESCAN_REQUIRED")
+                .unwrap(),
+            first
+        );
+        let keys = repo.get_account_keys(account_id).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].birthday_height, 400);
+        assert_eq!(keys[0].sapling_extsk, key.sapling_extsk);
+        assert_eq!(keys[0].orchard_extsk, key.orchard_extsk);
+        let state = crate::SpendabilityStateStorage::new(&db)
+            .load_state()
+            .unwrap();
+        assert!(!state.spendable);
+        assert!(state.rescan_required);
+        assert_eq!(state.required_rescan_from_height, 400);
+        assert_eq!(state.key_import_generation, 3);
+    }
+
+    #[test]
+    fn spending_key_import_rolls_back_if_replay_cannot_be_recorded() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Import".into(),
+                created_at: 1,
+            })
+            .unwrap();
+        db.conn()
+            .execute("DELETE FROM spendability_state", [])
+            .unwrap();
+        assert!(repo
+            .import_spending_key_with_rescan(
+                &verified_sapling_import(account_id, 0x31, 500),
+                "ERR_RESCAN_REQUIRED",
+            )
+            .is_err());
+        assert!(repo.get_account_keys(account_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn verified_spending_key_import_is_atomic_idempotent_and_rewinds_birthday() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Verified import".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let address = verified_sapling_address(account_id, "zs1verified-import");
+
+        let first = repo
+            .import_verified_spending_key(
+                &verified_sapling_import(account_id, 0x31, 500),
+                &address,
+                "ERR_RESCAN_REQUIRED",
+            )
+            .unwrap();
+        assert!(!first.1);
+        assert_eq!(first.2, 500);
+        assert!(first.3);
+        let first_state = crate::SpendabilityStateStorage::new(&db)
+            .load_state()
+            .unwrap();
+        assert_eq!(first_state.required_rescan_from_height, 500);
+        assert_eq!(first_state.key_import_generation, 1);
+
+        let second = repo
+            .import_verified_spending_key(
+                &verified_sapling_import(account_id, 0x31, 400),
+                &address,
+                "ERR_RESCAN_REQUIRED",
+            )
+            .unwrap();
+        assert_eq!(second.0, first.0);
+        assert!(second.1);
+        assert_eq!(second.2, 400);
+        assert!(second.3);
+        let second_state = crate::SpendabilityStateStorage::new(&db)
+            .load_state()
+            .unwrap();
+        assert_eq!(second_state.required_rescan_from_height, 400);
+        assert_eq!(second_state.key_import_generation, 2);
+
+        let keys = repo.get_account_keys(account_id).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].birthday_height, 400);
+        let stored_address = repo
+            .get_address_by_string(account_id, &address.address)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_address.key_id, Some(first.0));
+
+        let state = crate::SpendabilityStateStorage::new(&db)
+            .load_state()
+            .unwrap();
+        assert!(!state.spendable);
+        assert!(state.rescan_required);
+        assert_eq!(state.reason_code, "ERR_RESCAN_REQUIRED");
+
+        db.conn()
+            .execute(
+                "UPDATE spendability_state SET spendable = 1, rescan_required = 0, required_rescan_from_height = 0, reason_code = 'READY' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        let no_op = repo
+            .import_verified_spending_key(
+                &verified_sapling_import(account_id, 0x31, 400),
+                &address,
+                "ERR_RESCAN_REQUIRED",
+            )
+            .unwrap();
+        assert_eq!(no_op.0, first.0);
+        assert!(no_op.1);
+        assert_eq!(no_op.2, 400);
+        assert!(!no_op.3);
+        let ready_state = crate::SpendabilityStateStorage::new(&db)
+            .load_state()
+            .unwrap();
+        assert!(ready_state.spendable);
+        assert!(!ready_state.rescan_required);
+    }
+
+    #[test]
+    fn verified_import_persists_full_cursor_without_trusting_legacy_sequence() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Verified cursor import".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let mut address = verified_sapling_address(account_id, "zs1verified-cursor");
+        address.diversifier_index = u32::MAX;
+        address.diversifier_index_88 = Some([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+        let first = repo
+            .import_verified_spending_key(
+                &verified_sapling_import(account_id, 0x32, 500),
+                &address,
+                "ERR_RESCAN_REQUIRED",
+            )
+            .unwrap();
+        assert!(!first.1);
+        assert!(first.3);
+        let first_generation = crate::SpendabilityStateStorage::new(&db)
+            .load_state()
+            .unwrap()
+            .key_import_generation;
+
+        let stored = repo
+            .get_address_by_string(account_id, &address.address)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.diversifier_index, 0);
+        assert_eq!(
+            stored.diversifier_index_88,
+            Some([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        );
+        assert_eq!(
+            repo.get_next_diversifier_index_for_scope_and_type(
+                account_id,
+                first.0,
+                AddressScope::External,
+                AddressType::Sapling,
+            )
+            .unwrap(),
+            1
+        );
+
+        db.conn()
+            .execute(
+                "UPDATE spendability_state SET spendable = 1, rescan_required = 0, required_rescan_from_height = 0, reason_code = 'READY' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+
+        // Caller sequence metadata is neither an ownership proof nor an
+        // allocation cursor. A retry must not rewrite storage or reopen replay.
+        address.diversifier_index = 1;
+        let changed_metadata_retry = repo
+            .import_verified_spending_key(
+                &verified_sapling_import(account_id, 0x32, 500),
+                &address,
+                "ERR_RESCAN_REQUIRED",
+            )
+            .unwrap();
+        assert!(changed_metadata_retry.1);
+        assert!(!changed_metadata_retry.3);
+        assert_eq!(
+            crate::SpendabilityStateStorage::new(&db)
+                .load_state()
+                .unwrap()
+                .key_import_generation,
+            first_generation
+        );
+        assert_eq!(
+            repo.get_address_by_string(account_id, &address.address)
+                .unwrap()
+                .unwrap()
+                .diversifier_index,
+            0
+        );
+
+        // Repair missing cursor metadata without changing the established
+        // display sequence or making already-scanned key material unspendable.
+        db.conn()
+            .execute(
+                "UPDATE addresses SET diversifier_index = ?1, diversifier_index_be = NULL WHERE address = ?2",
+                rusqlite::params![i64::from(u32::MAX), &address.address],
+            )
+            .unwrap();
+        let cursor_repair = repo
+            .import_verified_spending_key(
+                &verified_sapling_import(account_id, 0x32, 500),
+                &address,
+                "ERR_RESCAN_REQUIRED",
+            )
+            .unwrap();
+        assert!(cursor_repair.1);
+        assert!(!cursor_repair.3);
+        let repaired = repo
+            .get_address_by_string(account_id, &address.address)
+            .unwrap()
+            .unwrap();
+        assert_eq!(repaired.diversifier_index, u32::MAX);
+        assert_eq!(
+            repaired.diversifier_index_88,
+            Some([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        );
+        assert_eq!(
+            repo.get_next_diversifier_index_for_scope_and_type(
+                account_id,
+                first.0,
+                AddressScope::External,
+                AddressType::Sapling,
+            )
+            .unwrap(),
+            0
+        );
+        let repaired_state = crate::SpendabilityStateStorage::new(&db)
+            .load_state()
+            .unwrap();
+        assert_eq!(repaired_state.key_import_generation, first_generation);
+        assert!(repaired_state.spendable);
+        assert!(!repaired_state.rescan_required);
+
+        let mut conflicting = address.clone();
+        conflicting.diversifier_index_88 = Some([10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+        let error = repo
+            .import_verified_spending_key(
+                &verified_sapling_import(account_id, 0x32, 500),
+                &conflicting,
+                "ERR_RESCAN_REQUIRED",
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("conflicting ZIP-32 index"));
+        let after_conflict = crate::SpendabilityStateStorage::new(&db)
+            .load_state()
+            .unwrap();
+        assert_eq!(after_conflict.key_import_generation, first_generation);
+        assert!(after_conflict.spendable);
+        assert!(!after_conflict.rescan_required);
+    }
+
+    #[test]
+    fn verified_import_allocates_stable_sequences_for_multiple_addresses() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Verified multi-address import".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let first_address = verified_sapling_address(account_id, "zs1verified-first");
+        let first = repo
+            .import_verified_spending_key(
+                &verified_sapling_import(account_id, 0x33, 500),
+                &first_address,
+                "ERR_RESCAN_REQUIRED",
+            )
+            .unwrap();
+        assert!(!first.1);
+        assert!(first.3);
+
+        db.conn()
+            .execute(
+                "UPDATE spendability_state SET spendable = 1, rescan_required = 0, required_rescan_from_height = 0, reason_code = 'READY' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        let first_generation = crate::SpendabilityStateStorage::new(&db)
+            .load_state()
+            .unwrap()
+            .key_import_generation;
+
+        let mut second_address = verified_sapling_address(account_id, "zs1verified-second");
+        second_address.diversifier_index = u32::MAX;
+        second_address.diversifier_index_88 = Some([4; 11]);
+        let second = repo
+            .import_verified_spending_key(
+                &verified_sapling_import(account_id, 0x33, 500),
+                &second_address,
+                "ERR_RESCAN_REQUIRED",
+            )
+            .unwrap();
+        assert_eq!(second.0, first.0);
+        assert!(second.1);
+        assert!(!second.3);
+        assert_eq!(
+            repo.get_address_by_string(account_id, &first_address.address)
+                .unwrap()
+                .unwrap()
+                .diversifier_index,
+            0
+        );
+        let stored_second = repo
+            .get_address_by_string(account_id, &second_address.address)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_second.diversifier_index, 1);
+        assert_eq!(stored_second.diversifier_index_88, Some([4; 11]));
+        let ready_state = crate::SpendabilityStateStorage::new(&db)
+            .load_state()
+            .unwrap();
+        assert_eq!(ready_state.key_import_generation, first_generation);
+        assert!(ready_state.spendable);
+        assert!(!ready_state.rescan_required);
+    }
+
+    #[test]
+    fn verified_ironwood_import_is_idempotent_and_preserves_ready_state() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Verified Ironwood import".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let address = verified_ironwood_address(account_id, "pirate1verified-ironwood");
+        let first = repo
+            .import_verified_spending_key(
+                &verified_ironwood_import(account_id, 0x81, 500),
+                &address,
+                "ERR_RESCAN_REQUIRED",
+            )
+            .unwrap();
+        assert!(!first.1);
+        assert!(first.3);
+        let stored = repo
+            .get_address_by_string(account_id, &address.address)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.key_id, Some(first.0));
+        assert_eq!(stored.diversifier_index, 0);
+        assert_eq!(stored.address_type, AddressType::Ironwood);
+
+        db.conn()
+            .execute(
+                "UPDATE spendability_state SET spendable = 1, rescan_required = 0, required_rescan_from_height = 0, reason_code = 'READY' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        let no_op = repo
+            .import_verified_spending_key(
+                &verified_ironwood_import(account_id, 0x81, 500),
+                &address,
+                "ERR_RESCAN_REQUIRED",
+            )
+            .unwrap();
+        assert_eq!(no_op.0, first.0);
+        assert!(no_op.1);
+        assert!(!no_op.3);
+        assert_eq!(repo.get_account_keys(account_id).unwrap().len(), 1);
+        let ready_state = crate::SpendabilityStateStorage::new(&db)
+            .load_state()
+            .unwrap();
+        assert!(ready_state.spendable);
+        assert!(!ready_state.rescan_required);
+    }
+
+    #[test]
+    fn verified_imports_merge_the_earliest_rescan_floor_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("verified-import-floor.db");
+        let salt = crate::security::generate_salt();
+        let key = EncryptionKey::from_passphrase("verified-import-floor", &salt).unwrap();
+        let master_key = MasterKey::generate(EncryptionAlgorithm::ChaCha20Poly1305);
+        let db = Database::open(&path, &key, master_key.clone()).unwrap();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Verified import floor".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+
+        let sapling = repo
+            .import_verified_spending_key(
+                &verified_sapling_import(account_id, 0x91, 400),
+                &verified_sapling_address(account_id, "zs1floor-sapling"),
+                "ERR_RESCAN_REQUIRED",
+            )
+            .unwrap();
+        let ironwood = repo
+            .import_verified_spending_key(
+                &verified_ironwood_import(account_id, 0x92, 700),
+                &verified_ironwood_address(account_id, "pirate1floor-ironwood"),
+                "ERR_RESCAN_REQUIRED",
+            )
+            .unwrap();
+
+        assert!(sapling.3);
+        assert!(ironwood.3);
+        let pending = crate::SpendabilityStateStorage::new(&db)
+            .load_state()
+            .unwrap();
+        assert_eq!(pending.required_rescan_from_height, 400);
+        assert_eq!(pending.key_import_generation, 2);
+        drop(repo);
+        drop(db);
+
+        let reopened = Database::open_existing(&path, &key, master_key).unwrap();
+        let state = crate::SpendabilityStateStorage::new(&reopened)
+            .load_state()
+            .unwrap();
+        assert!(state.rescan_required);
+        assert_eq!(state.required_rescan_from_height, 400);
+        assert_eq!(state.key_import_generation, 2);
+    }
+
+    #[test]
+    fn verified_spending_key_import_replaces_legacy_zero_birthday() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Legacy zero birthday".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let address = verified_sapling_address(account_id, "zs1legacy-zero-birthday");
+        let first = repo
+            .import_verified_spending_key(
+                &verified_sapling_import(account_id, 0x61, 500),
+                &address,
+                "ERR_RESCAN_REQUIRED",
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE account_keys SET birthday_height = 0 WHERE id = ?1",
+                [first.0],
+            )
+            .unwrap();
+
+        let repaired = repo
+            .import_verified_spending_key(
+                &verified_sapling_import(account_id, 0x61, 450),
+                &address,
+                "ERR_RESCAN_REQUIRED",
+            )
+            .unwrap();
+        assert_eq!(repaired.0, first.0);
+        assert!(repaired.1);
+        assert_eq!(repaired.2, 450);
+        assert!(repaired.3);
+        assert_eq!(
+            repo.get_account_key_by_id(first.0)
+                .unwrap()
+                .unwrap()
+                .birthday_height,
+            450
+        );
+    }
+
+    #[test]
+    fn verified_spending_key_import_repairs_address_metadata_exactly() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Address metadata repair".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let address = verified_sapling_address(account_id, "zs1metadata-repair");
+        let first = repo
+            .import_verified_spending_key(
+                &verified_sapling_import(account_id, 0x71, 500),
+                &address,
+                "ERR_RESCAN_REQUIRED",
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE addresses SET key_id = NULL, diversifier_index = 7, address_type = 'Orchard', address_scope = 'internal' WHERE address = ?1",
+                [&address.address],
+            )
+            .unwrap();
+
+        let repaired = repo
+            .import_verified_spending_key(
+                &verified_sapling_import(account_id, 0x71, 500),
+                &address,
+                "ERR_RESCAN_REQUIRED",
+            )
+            .unwrap();
+        assert_eq!(repaired.0, first.0);
+        assert!(repaired.1);
+        assert!(repaired.3);
+        let stored = repo
+            .get_address_by_string(account_id, &address.address)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.key_id, Some(first.0));
+        assert_eq!(stored.diversifier_index, 7);
+        assert_eq!(stored.address_type, AddressType::Sapling);
+        assert_eq!(stored.address_scope, AddressScope::External);
+    }
+
+    #[test]
+    fn verified_spending_key_import_rolls_back_on_address_conflict() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Verified import conflict".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let address = verified_sapling_address(account_id, "zs1verified-conflict");
+
+        repo.import_verified_spending_key(
+            &verified_sapling_import(account_id, 0x41, 500),
+            &address,
+            "ERR_RESCAN_REQUIRED",
+        )
+        .unwrap();
+
+        let error = repo
+            .import_verified_spending_key(
+                &verified_sapling_import(account_id, 0x51, 500),
+                &address,
+                "ERR_RESCAN_REQUIRED",
+            )
+            .unwrap_err();
+        assert!(matches!(error, Error::Validation(_)));
+        assert_eq!(repo.get_account_keys(account_id).unwrap().len(), 1);
     }
 
     fn make_sapling_note_blob_and_commitment(
@@ -4670,6 +8098,174 @@ mod tests {
         let raw = hex::decode(txid).expect("hex decode");
         let display = txid_hex_from_bytes(&raw.iter().rev().copied().collect::<Vec<u8>>());
         assert_eq!(display, txid);
+    }
+
+    #[test]
+    fn seed_account_discovery_keeps_used_keys_and_retires_unused_lookahead() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Legacy discovery".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let used_key_id = insert_spendable_account_key(&repo, account_id, 1);
+        let unused_key_id = insert_spendable_account_key(&repo, account_id, 1);
+        repo.upsert_seed_derived_account_key(used_key_id, account_id, 1, true)
+            .unwrap();
+        repo.upsert_seed_derived_account_key(unused_key_id, account_id, 2, true)
+            .unwrap();
+
+        repo.insert_note(&NoteRecord {
+            id: None,
+            account_id,
+            key_id: Some(used_key_id),
+            note_type: NoteType::Sapling,
+            value: 50,
+            nullifier: vec![0x31; 32],
+            commitment: vec![0x32; 32],
+            spent: true,
+            height: 100,
+            txid: vec![0x33; 32],
+            output_index: 0,
+            address_id: None,
+            spent_txid: Some(vec![0x34; 32]),
+            diversifier: None,
+            note: None,
+            position: Some(0),
+            memo: None,
+        })
+        .unwrap();
+
+        let outcome = repo
+            .finalize_legacy_sapling_account_discovery(account_id)
+            .unwrap();
+
+        assert_eq!(outcome.retained, 1);
+        assert_eq!(outcome.retired, 1);
+        assert_eq!(outcome.highest_used_index, Some(1));
+        assert!(repo.get_account_key_by_id(used_key_id).unwrap().is_some());
+        assert!(repo.get_account_key_by_id(unused_key_id).unwrap().is_none());
+        assert_eq!(
+            repo.get_seed_derived_account_keys(account_id).unwrap(),
+            vec![SeedDerivedAccountKey {
+                key_id: used_key_id,
+                account_id,
+                derivation_index: 1,
+                is_discovery_candidate: false,
+            }]
+        );
+        assert!(repo.legacy_sapling_account_discovery_complete().unwrap());
+    }
+
+    #[test]
+    fn user_added_seed_accounts_are_consecutive_atomic_and_durable() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Sequential accounts".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let encrypted_key = |index: u32| {
+            repo.encrypt_account_key_fields(&AccountKey {
+                id: None,
+                account_id,
+                key_type: KeyType::ImportSpend,
+                key_scope: KeyScope::Account,
+                label: Some(format!("Seed account {index}")),
+                birthday_height: 1,
+                created_at: i64::from(index),
+                spendable: true,
+                sapling_extsk: Some(vec![index as u8; 169]),
+                sapling_dfvk: None,
+                orchard_extsk: None,
+                orchard_fvk: None,
+                encrypted_mnemonic: None,
+            })
+            .unwrap()
+        };
+
+        let first = vec![(1, encrypted_key(1)), (2, encrypted_key(2))];
+        let key_ids = repo
+            .insert_seed_derived_accounts(account_id, None, &first)
+            .unwrap();
+        assert_eq!(key_ids.len(), 2);
+        assert!(repo.seed_key_scan_replay_required().unwrap());
+        repo.clear_seed_key_scan_replay_required().unwrap();
+        assert_eq!(
+            repo.get_seed_derived_account_keys(account_id)
+                .unwrap()
+                .iter()
+                .map(|entry| (entry.derivation_index, entry.is_discovery_candidate))
+                .collect::<Vec<_>>(),
+            vec![(1, false), (2, false)]
+        );
+
+        let imported_id = repo.upsert_account_key(&encrypted_key(3)).unwrap();
+        let mut linked = encrypted_key(3);
+        linked.id = Some(imported_id);
+        repo.insert_seed_derived_accounts(account_id, Some(2), &[(3, linked)])
+            .unwrap();
+        assert_eq!(repo.get_account_keys(account_id).unwrap().len(), 3);
+        assert!(repo.seed_key_scan_replay_required().unwrap());
+        repo.clear_seed_key_scan_replay_required().unwrap();
+
+        let invalid_gap = vec![(4, encrypted_key(4)), (6, encrypted_key(6))];
+        assert!(repo
+            .insert_seed_derived_accounts(account_id, Some(3), &invalid_gap)
+            .is_err());
+        assert_eq!(repo.get_account_keys(account_id).unwrap().len(), 3);
+        assert!(!repo.seed_key_scan_replay_required().unwrap());
+        assert_eq!(
+            repo.get_seed_derived_account_keys(account_id)
+                .unwrap()
+                .len(),
+            3
+        );
+
+        let stale = vec![(1, encrypted_key(1))];
+        assert!(repo
+            .insert_seed_derived_accounts(account_id, None, &stale)
+            .is_err());
+        assert_eq!(repo.get_account_keys(account_id).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn transaction_metadata_queries_support_large_histories() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let txids = (0..=TRANSACTION_QUERY_CHUNK_SIZE)
+            .map(|index| format!("{index:064x}"))
+            .collect::<Vec<_>>();
+        let first = txids.first().unwrap();
+        let last = txids.last().unwrap();
+
+        repo.upsert_transaction(first, 100, 1_000, 10).unwrap();
+        repo.upsert_transaction(last, 200, 2_000, 20).unwrap();
+        repo.upsert_tx_memo(first, b"first").unwrap();
+        repo.upsert_tx_memo(last, b"last").unwrap();
+
+        let heights = repo.get_transaction_heights(&txids).unwrap();
+        let timestamps = repo.get_transaction_timestamps(&txids).unwrap();
+        let fees = repo.get_transaction_fees(&txids).unwrap();
+        let memos = repo.get_transaction_memos(&txids).unwrap();
+
+        assert_eq!(heights.get(first), Some(&100));
+        assert_eq!(heights.get(last), Some(&200));
+        assert_eq!(timestamps.get(first), Some(&1_000));
+        assert_eq!(timestamps.get(last), Some(&2_000));
+        assert_eq!(fees.get(first), Some(&10));
+        assert_eq!(fees.get(last), Some(&20));
+        assert_eq!(
+            memos.get(first).map(Vec::as_slice),
+            Some(b"first".as_slice())
+        );
+        assert_eq!(memos.get(last).map(Vec::as_slice), Some(b"last".as_slice()));
     }
 
     #[test]
@@ -4967,6 +8563,55 @@ mod tests {
     }
 
     #[test]
+    fn historical_note_positions_keep_only_valid_positioned_notes() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Hint Account".to_string(),
+                created_at: chrono::Utc::now().timestamp(),
+            })
+            .unwrap();
+
+        let make_note = |note_type, output_index, position| NoteRecord {
+            id: None,
+            account_id,
+            key_id: None,
+            note_type,
+            value: 1,
+            nullifier: vec![output_index as u8; 32],
+            commitment: vec![output_index as u8 + 1; 32],
+            spent: output_index % 2 == 0,
+            height: 100 + output_index,
+            txid: vec![output_index as u8 + 2; 32],
+            output_index,
+            address_id: None,
+            spent_txid: None,
+            diversifier: None,
+            note: None,
+            position,
+            memo: None,
+        };
+
+        repo.insert_note(&make_note(NoteType::Sapling, 1, Some(65_543)))
+            .unwrap();
+        repo.insert_note(&make_note(NoteType::Ironwood, 2, Some(131_081)))
+            .unwrap();
+        repo.insert_note(&make_note(NoteType::Sapling, 3, None))
+            .unwrap();
+        repo.insert_note(&make_note(NoteType::Ironwood, 4, Some(-1)))
+            .unwrap();
+
+        let mut positions = repo.get_historical_note_positions(account_id).unwrap();
+        positions.sort_by_key(|(_, position)| *position);
+
+        assert_eq!(positions.len(), 2);
+        assert_eq!(positions[0], (NoteType::Sapling, 65_543));
+        assert_eq!(positions[1], (NoteType::Ironwood, 131_081));
+    }
+
+    #[test]
     fn test_note_encryption_stored_as_encrypted() {
         let db = test_db();
         let repo = Repository::new(&db);
@@ -5058,6 +8703,809 @@ mod tests {
     }
 
     #[test]
+    fn account_encryption_preflight_rejects_tampered_note_fields() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Preflight".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        insert_received_note(
+            &repo,
+            account_id,
+            vec![0x31; 32],
+            NoteType::Sapling,
+            0,
+            50,
+            100,
+            None,
+            None,
+            false,
+            0x41,
+        );
+        repo.validate_account_encryption(account_id).unwrap();
+
+        db.conn()
+            .execute("UPDATE notes SET height = ?1", params![vec![0x55u8; 32]])
+            .unwrap();
+
+        assert!(repo.validate_account_encryption(account_id).is_err());
+    }
+
+    #[test]
+    fn account_encryption_preflight_rejects_tampered_key_fields() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Preflight key".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let key_id = insert_spendable_account_key(&repo, account_id, 1);
+        repo.validate_account_encryption(account_id).unwrap();
+
+        db.conn()
+            .execute(
+                "UPDATE account_keys SET sapling_extsk = ?1 WHERE id = ?2",
+                params![vec![0x55u8; 32], key_id],
+            )
+            .unwrap();
+
+        assert!(repo.validate_account_encryption(account_id).is_err());
+    }
+
+    #[test]
+    fn account_encryption_preflight_rejects_tampered_unlinked_spends() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Preflight spend".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        repo.upsert_unlinked_spend_nullifiers_with_txid(
+            account_id,
+            &[(NoteType::Sapling, [0x31; 32], [0x41; 32])],
+        )
+        .unwrap();
+        repo.validate_account_encryption(account_id).unwrap();
+
+        db.conn()
+            .execute(
+                "UPDATE unlinked_spend_nullifiers SET spending_txid = ?1",
+                params![vec![0x55u8; 32]],
+            )
+            .unwrap();
+
+        assert!(repo.validate_account_encryption(account_id).is_err());
+    }
+
+    #[test]
+    fn outgoing_intent_is_encrypted_and_survives_chain_state_clear() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Outgoing intent".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let txid = "ab".repeat(32);
+
+        repo.upsert_outgoing_transaction_intent(
+            account_id,
+            &txid,
+            250_000_000,
+            10_000,
+            1_700_000_000,
+            4_000_040,
+        )
+        .unwrap();
+
+        let encrypted_amount: Vec<u8> = db
+            .conn()
+            .query_row(
+                "SELECT amount FROM outgoing_transaction_intents WHERE txid = ?1",
+                [&txid],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_ne!(encrypted_amount, 250_000_000i64.to_le_bytes());
+        assert_eq!(
+            repo.get_outgoing_transaction_intents(account_id).unwrap(),
+            vec![OutgoingTransactionIntent {
+                txid: txid.clone(),
+                account_id,
+                amount: 250_000_000,
+                fee: 10_000,
+                broadcast_at: 1_700_000_000,
+                expiry_height: 4_000_040,
+            }]
+        );
+
+        repo.clear_chain_state().unwrap();
+
+        let intents = repo.get_outgoing_transaction_intents(account_id).unwrap();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].txid, txid);
+        assert_eq!(intents[0].amount, 250_000_000);
+    }
+
+    #[test]
+    fn qortal_fallback_requires_confirmed_attributed_outgoing_accounting() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        // scope: 0 = known, 1 = missing, 2 = dangling address link.
+        // net-zero is a synthetic sign-detection fixture, not a claim that
+        // these inputs/outputs form a conserved single-wallet transaction.
+        let cases = [
+            (
+                "intent",
+                250_010_000,
+                0,
+                0,
+                Some(250_000_000),
+                true,
+                0,
+                10_000,
+                Some(250_000_000),
+            ),
+            (
+                "historical",
+                250_000_000,
+                0,
+                0,
+                None,
+                true,
+                0,
+                10_000,
+                Some(249_990_000),
+            ),
+            (
+                "change",
+                500_000_000,
+                249_990_000,
+                0,
+                Some(250_000_000),
+                true,
+                0,
+                10_000,
+                Some(250_000_000),
+            ),
+            (
+                "self",
+                250_010_000,
+                0,
+                250_000_000,
+                None,
+                true,
+                0,
+                10_000,
+                Some(250_000_000),
+            ),
+            (
+                "internal",
+                250_010_000,
+                250_000_000,
+                0,
+                Some(250_000_000),
+                true,
+                0,
+                10_000,
+                Some(0),
+            ),
+            (
+                "split",
+                500_000_000,
+                249_990_000,
+                100_000_000,
+                Some(250_000_000),
+                true,
+                0,
+                10_000,
+                Some(250_000_000),
+            ),
+            (
+                "pending",
+                500_000_000,
+                0,
+                0,
+                Some(250_000_000),
+                false,
+                0,
+                10_000,
+                None,
+            ),
+            (
+                "unknown",
+                500_000_000,
+                249_990_000,
+                0,
+                Some(250_000_000),
+                true,
+                1,
+                10_000,
+                None,
+            ),
+            (
+                "dangling",
+                500_000_000,
+                249_990_000,
+                0,
+                Some(250_000_000),
+                true,
+                2,
+                10_000,
+                None,
+            ),
+            ("fee-only", 10_000, 0, 0, None, true, 0, 10_000, Some(0)),
+            ("underflow", 5_000, 0, 0, None, true, 0, 10_000, None),
+            ("inferred-fee", 250_000_000, 0, 0, None, true, 0, 0, None),
+            (
+                "custom-fee",
+                250_000_000,
+                0,
+                0,
+                None,
+                true,
+                0,
+                20_000,
+                Some(249_980_000),
+            ),
+            (
+                "dust-fee",
+                250_000_000,
+                0,
+                0,
+                None,
+                true,
+                0,
+                10_001,
+                Some(249_989_999),
+            ),
+            (
+                "pending-internal",
+                250_010_000,
+                250_000_000,
+                0,
+                Some(250_000_000),
+                false,
+                0,
+                10_000,
+                None,
+            ),
+            (
+                "reversed-intent",
+                250_010_000,
+                0,
+                0,
+                Some(250_000_000),
+                true,
+                0,
+                10_000,
+                Some(250_000_000),
+            ),
+            (
+                "net-zero",
+                250_010_000,
+                0,
+                250_010_000,
+                None,
+                true,
+                0,
+                10_000,
+                Some(250_000_000),
+            ),
+        ];
+        for (name, input, internal, external, intent, confirmed, scope, fee, expected) in cases {
+            let account_id = repo
+                .insert_account(&Account {
+                    id: None,
+                    name: name.into(),
+                    created_at: 1,
+                })
+                .unwrap();
+            let mut spend_txid: Vec<u8> = (0..32).collect();
+            spend_txid[0] = account_id as u8;
+            let txid = txid_hex_from_bytes(&spend_txid);
+            insert_received_note(
+                &repo,
+                account_id,
+                vec![128 + account_id as u8; 32],
+                NoteType::Ironwood,
+                0,
+                input,
+                100,
+                None,
+                None,
+                false,
+                0x31,
+            );
+            assert!(repo
+                .mark_note_spent_by_nullifier_with_txid(account_id, &[0x31; 32], &spend_txid)
+                .unwrap());
+            for (index, value, address_scope) in [
+                (0, internal, AddressScope::Internal),
+                (1, external, AddressScope::External),
+            ] {
+                if value == 0 {
+                    continue;
+                }
+                let address = Address {
+                    id: None,
+                    key_id: None,
+                    account_id,
+                    diversifier_index: index,
+                    diversifier_index_88: None,
+                    address: format!("pirate1-{name}-{index}"),
+                    address_type: AddressType::Ironwood,
+                    label: None,
+                    created_at: 1,
+                    color_tag: ColorTag::None,
+                    address_scope,
+                };
+                repo.upsert_address(&address).unwrap();
+                let id = repo
+                    .get_address_by_string(account_id, &address.address)
+                    .unwrap()
+                    .unwrap()
+                    .id;
+                let id = match scope {
+                    1 => None,
+                    2 => Some(i64::MAX),
+                    _ => id,
+                };
+                insert_received_note(
+                    &repo,
+                    account_id,
+                    spend_txid.clone(),
+                    NoteType::Ironwood,
+                    i64::from(index),
+                    value,
+                    if confirmed { 101 } else { 0 },
+                    id,
+                    None,
+                    false,
+                    0x40 + index as u8,
+                );
+            }
+            if let Some(amount) = intent {
+                let intent_txid = if name == "reversed-intent" {
+                    reverse_txid_hex(&txid).unwrap()
+                } else {
+                    txid.clone()
+                };
+                repo.upsert_outgoing_transaction_intent(
+                    account_id,
+                    &intent_txid,
+                    amount,
+                    fee,
+                    2_100,
+                    0,
+                )
+                .unwrap();
+            }
+            repo.upsert_transaction(
+                &txid,
+                if confirmed { 101 } else { 0 },
+                2_100,
+                i64::try_from(fee).unwrap(),
+            )
+            .unwrap();
+            let rows = repo
+                .get_transactions_with_options(account_id, None, 101, 1, false)
+                .unwrap();
+            let row = rows.iter().find(|row| row.txid == txid).unwrap();
+            assert!(row.has_outgoing, "{name}");
+            assert_eq!(row.outgoing_value, expected, "{name}");
+            assert_eq!(
+                row.outgoing_before_fee,
+                if confirmed && scope == 0 && intent.is_none() {
+                    u64::try_from(input - internal).ok()
+                } else {
+                    None
+                },
+                "{name}"
+            );
+            assert_eq!(row.outgoing_scope_known, confirmed && scope == 0, "{name}");
+            assert_eq!(row.stored_fee, (fee > 0).then_some(fee), "{name}");
+            assert_eq!(
+                row.outgoing_value_estimate,
+                if name == "inferred-fee" {
+                    Some(249_990_000)
+                } else {
+                    None
+                },
+                "{name}"
+            );
+            assert_eq!(
+                rows.iter().filter(|row| row.txid == txid).count(),
+                1,
+                "{name}"
+            );
+            let incoming = rows.iter().find(|row| row.txid != txid).unwrap();
+            assert!(!incoming.has_outgoing, "{name}");
+            assert_eq!(incoming.outgoing_value, None, "{name}");
+            if name == "net-zero" {
+                assert_eq!(row.amount, 0);
+            }
+            if name == "split" {
+                let split = repo
+                    .get_transactions_with_options(account_id, None, 101, 1, true)
+                    .unwrap();
+                let split: Vec<_> = split.iter().filter(|row| row.txid == txid).collect();
+                assert_eq!(split.len(), 2);
+                assert_eq!(split.iter().filter(|row| row.has_outgoing).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn outgoing_intent_excludes_unseen_and_confirmed_change_from_send_amount() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Exact outgoing amount".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let spend_txid = vec![0x55; 32];
+        let spend_txid_hex = txid_hex_from_bytes(&spend_txid);
+        insert_received_note(
+            &repo,
+            account_id,
+            vec![0x11; 32],
+            NoteType::Ironwood,
+            0,
+            500_000_000,
+            100,
+            None,
+            None,
+            false,
+            0x31,
+        );
+        assert!(repo
+            .mark_note_spent_by_nullifier_with_txid(account_id, &[0x31; 32], &spend_txid,)
+            .unwrap());
+        repo.upsert_outgoing_transaction_intent(
+            account_id,
+            &spend_txid_hex,
+            250_000_000,
+            10_000,
+            2_000,
+            140,
+        )
+        .unwrap();
+
+        let pending = repo
+            .get_transactions_with_options(account_id, None, 100, 1, true)
+            .unwrap();
+        let pending_send = pending
+            .iter()
+            .find(|tx| tx.txid == spend_txid_hex)
+            .expect("pending outgoing transaction");
+        assert_eq!(pending_send.height, 0);
+        assert_eq!(pending_send.amount, -250_000_000);
+
+        let internal_address = Address {
+            id: None,
+            key_id: None,
+            account_id,
+            diversifier_index: 1,
+            diversifier_index_88: None,
+            address: "pirate1-internal-change".to_string(),
+            address_type: AddressType::Ironwood,
+            label: None,
+            created_at: 2_000,
+            color_tag: ColorTag::None,
+            address_scope: AddressScope::Internal,
+        };
+        repo.upsert_address(&internal_address).unwrap();
+        let internal_address_id = repo
+            .get_address_by_string(account_id, &internal_address.address)
+            .unwrap()
+            .and_then(|address| address.id)
+            .unwrap();
+        insert_received_note(
+            &repo,
+            account_id,
+            spend_txid,
+            NoteType::Ironwood,
+            1,
+            249_990_000,
+            101,
+            Some(internal_address_id),
+            None,
+            false,
+            0x41,
+        );
+        repo.upsert_transaction(&spend_txid_hex, 101, 2_100, 10_000)
+            .unwrap();
+
+        let confirmed = repo
+            .get_transactions_with_options(account_id, None, 101, 1, true)
+            .unwrap();
+        let confirmed_send = confirmed
+            .iter()
+            .find(|tx| tx.txid == spend_txid_hex)
+            .expect("confirmed outgoing transaction");
+        assert_eq!(confirmed_send.height, 101);
+        assert_eq!(confirmed_send.amount, -250_000_000);
+        assert_eq!(confirmed_send.fee, 10_000);
+    }
+
+    #[test]
+    fn expired_outgoing_intent_releases_locked_notes_after_scanned_height_passes_expiry() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Expired outgoing intent".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let spend_txid = vec![0x55; 32];
+        let spend_txid_hex = txid_hex_from_bytes(&spend_txid);
+        insert_received_note(
+            &repo,
+            account_id,
+            vec![0x11; 32],
+            NoteType::Sapling,
+            0,
+            500_000_000,
+            100,
+            None,
+            None,
+            false,
+            0x31,
+        );
+        assert!(repo
+            .mark_note_spent_by_nullifier_with_txid(account_id, &[0x31; 32], &spend_txid,)
+            .unwrap());
+        repo.upsert_outgoing_transaction_intent(
+            account_id,
+            &spend_txid_hex,
+            250_000_000,
+            10_000,
+            2_000,
+            140,
+        )
+        .unwrap();
+
+        assert!(repo.get_unspent_notes(account_id).unwrap().is_empty());
+        assert_eq!(
+            repo.release_expired_outgoing_notes(account_id, 140)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            repo.release_expired_outgoing_notes(account_id, 141)
+                .unwrap(),
+            1
+        );
+        assert_eq!(repo.get_unspent_notes(account_id).unwrap().len(), 1);
+
+        let history = repo
+            .get_transactions_with_options(account_id, None, 141, 1, true)
+            .unwrap();
+        let expired = history
+            .iter()
+            .find(|tx| tx.txid == spend_txid_hex)
+            .expect("expired outgoing transaction");
+        assert!(expired.expired);
+        assert_eq!(expired.expiry_height, Some(140));
+    }
+
+    #[test]
+    fn confirmed_outgoing_intent_never_releases_its_spent_notes() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Confirmed outgoing intent".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let spend_txid = vec![0x66; 32];
+        let spend_txid_hex = txid_hex_from_bytes(&spend_txid);
+        insert_received_note(
+            &repo,
+            account_id,
+            vec![0x22; 32],
+            NoteType::Sapling,
+            0,
+            500_000_000,
+            100,
+            None,
+            None,
+            false,
+            0x41,
+        );
+        assert!(repo
+            .mark_note_spent_by_nullifier_with_txid(account_id, &[0x41; 32], &spend_txid,)
+            .unwrap());
+        repo.upsert_outgoing_transaction_intent(
+            account_id,
+            &spend_txid_hex,
+            250_000_000,
+            10_000,
+            2_000,
+            140,
+        )
+        .unwrap();
+        repo.upsert_transaction(&spend_txid_hex, 130, 2_100, 10_000)
+            .unwrap();
+
+        assert_eq!(
+            repo.release_expired_outgoing_notes(account_id, 141)
+                .unwrap(),
+            0
+        );
+        assert!(repo.get_unspent_notes(account_id).unwrap().is_empty());
+        let history = repo
+            .get_transactions_with_options(account_id, None, 141, 1, true)
+            .unwrap();
+        let confirmed = history
+            .iter()
+            .find(|tx| tx.txid == spend_txid_hex)
+            .expect("confirmed outgoing transaction");
+        assert!(!confirmed.expired);
+    }
+
+    #[test]
+    fn expired_outgoing_intent_does_not_release_notes_spent_by_another_transaction() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Reconciled conflicting spend".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let pending_txid = [0x55; 32];
+        let confirmed_txid = [0x77; 32];
+        insert_received_note(
+            &repo,
+            account_id,
+            vec![0x11; 32],
+            NoteType::Sapling,
+            0,
+            500_000_000,
+            100,
+            None,
+            None,
+            false,
+            0x31,
+        );
+        repo.mark_note_spent_by_nullifier_with_txid(account_id, &[0x31; 32], &pending_txid)
+            .unwrap();
+        repo.upsert_outgoing_transaction_intent(
+            account_id,
+            &txid_hex_from_bytes(&pending_txid),
+            250_000_000,
+            10_000,
+            2_000,
+            140,
+        )
+        .unwrap();
+        // Sync's fallback must replace the provisional spending txid with the
+        // actual chain spend even though the note was already locally locked.
+        repo.apply_spend_updates_with_txmeta(
+            account_id,
+            &[],
+            &[([0x31; 32], confirmed_txid)],
+            &[(txid_hex_from_bytes(&confirmed_txid), 130, 2_100, 10_000)],
+        )
+        .unwrap();
+        assert_eq!(
+            repo.release_expired_outgoing_notes(account_id, 141)
+                .unwrap(),
+            0
+        );
+        assert!(repo.get_unspent_notes(account_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_outgoing_intent_waits_one_full_lifetime_after_upgrade() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Legacy outgoing intent".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let txid = "77".repeat(32);
+        repo.upsert_outgoing_transaction_intent(account_id, &txid, 20, 1, 2_000, 0)
+            .unwrap();
+
+        assert_eq!(
+            repo.initialize_legacy_outgoing_expiries(account_id, 4_000_000, 40)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            repo.initialize_legacy_outgoing_expiries(account_id, 4_000_010, 40)
+                .unwrap(),
+            0
+        );
+        let intents = repo.get_outgoing_transaction_intents(account_id).unwrap();
+        assert_eq!(intents[0].expiry_height, 4_000_040);
+    }
+
+    #[test]
+    fn pending_transactions_sort_before_confirmed_history() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Pending ordering".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let confirmed_txid = vec![0x22; 32];
+        insert_received_note(
+            &repo,
+            account_id,
+            confirmed_txid.clone(),
+            NoteType::Sapling,
+            0,
+            100_000_000,
+            4_000_000,
+            None,
+            None,
+            false,
+            0x22,
+        );
+        repo.upsert_transaction(&txid_hex_from_bytes(&confirmed_txid), 4_000_000, 1_000, 0)
+            .unwrap();
+        let older_pending = "33".repeat(32);
+        let newer_pending = "44".repeat(32);
+        repo.upsert_outgoing_transaction_intent(
+            account_id,
+            &older_pending,
+            20,
+            1,
+            2_000,
+            4_000_040,
+        )
+        .unwrap();
+        repo.upsert_outgoing_transaction_intent(
+            account_id,
+            &newer_pending,
+            30,
+            1,
+            3_000,
+            4_000_040,
+        )
+        .unwrap();
+
+        let history = repo
+            .get_transactions_with_options(account_id, None, 4_000_000, 1, true)
+            .unwrap();
+
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].txid, newer_pending);
+        assert_eq!(history[1].txid, older_pending);
+        assert_eq!(history[2].height, 4_000_000);
+    }
+
+    #[test]
     fn test_transactions_use_tx_memo_when_note_memo_is_empty_payload() {
         let db = test_db();
         let repo = Repository::new(&db);
@@ -5110,6 +9558,347 @@ mod tests {
     }
 
     #[test]
+    fn canonical_received_notes_fold_rescan_duplicates_and_txid_orientations() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Deposit history".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let address = Address {
+            id: None,
+            key_id: None,
+            account_id,
+            diversifier_index: 0,
+            diversifier_index_88: None,
+            address: "zs1deposit-history".to_string(),
+            address_type: AddressType::Sapling,
+            label: None,
+            created_at: 1,
+            color_tag: ColorTag::None,
+            address_scope: AddressScope::External,
+        };
+        repo.upsert_address(&address).unwrap();
+        let address_id = repo
+            .get_address_by_string(account_id, &address.address)
+            .unwrap()
+            .and_then(|entry| entry.id)
+            .unwrap();
+
+        let txid = (0u8..32).collect::<Vec<_>>();
+        let mut reversed_txid = txid.clone();
+        reversed_txid.reverse();
+        repo.upsert_transaction(&hex::encode(&txid), 500, 1_234_567, 0)
+            .unwrap();
+        insert_received_note(
+            &repo,
+            account_id,
+            txid.clone(),
+            NoteType::Sapling,
+            2,
+            75_000,
+            500,
+            None,
+            Some(vec![1, 2, 3]),
+            true,
+            1,
+        );
+        insert_received_note(
+            &repo,
+            account_id,
+            txid.clone(),
+            NoteType::Sapling,
+            2,
+            75_000,
+            0,
+            Some(address_id),
+            None,
+            false,
+            2,
+        );
+        insert_received_note(
+            &repo,
+            account_id,
+            reversed_txid,
+            NoteType::Sapling,
+            2,
+            75_000,
+            500,
+            Some(address_id),
+            None,
+            false,
+            3,
+        );
+
+        let received = repo.get_canonical_received_notes(account_id).unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].txid, txid_hex_from_bytes(&txid));
+        assert_eq!(received[0].note_type, NoteType::Sapling);
+        assert_eq!(received[0].output_index, 2);
+        assert_eq!(received[0].value, 75_000);
+        assert_eq!(received[0].height, 500);
+        assert_eq!(received[0].timestamp, Some(1_234_567));
+        assert_eq!(received[0].address_id, Some(address_id));
+        assert_eq!(received[0].note, Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn prepare_note_upserts_coalesces_spent_rescan_rows_by_pool() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Note upsert repair".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let txid = vec![0x44; 32];
+        let spending_txid = [0x99; 32];
+
+        insert_received_note(
+            &repo,
+            account_id,
+            txid.clone(),
+            NoteType::Sapling,
+            3,
+            75_000,
+            500,
+            None,
+            None,
+            false,
+            7,
+        );
+        let survivor_id: i64 = db
+            .conn()
+            .query_row("SELECT MIN(id) FROM notes", [], |row| row.get(0))
+            .unwrap();
+        assert!(repo
+            .mark_note_spent_by_nullifier_with_txid(account_id, &[7; 32], &spending_txid)
+            .unwrap());
+        insert_received_note(
+            &repo,
+            account_id,
+            txid.clone(),
+            NoteType::Sapling,
+            3,
+            75_000,
+            500,
+            None,
+            Some(vec![1, 2, 3]),
+            false,
+            7,
+        );
+        insert_received_note(
+            &repo,
+            account_id,
+            txid.clone(),
+            NoteType::Ironwood,
+            3,
+            75_000,
+            500,
+            None,
+            Some(vec![4, 5, 6]),
+            false,
+            8,
+        );
+
+        let candidates = HashSet::from([(txid, 3, NoteType::Sapling)]);
+        let prepared = repo.prepare_note_upserts(account_id, &candidates).unwrap();
+
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].id, Some(survivor_id));
+        assert!(prepared[0].spent);
+        assert_eq!(prepared[0].spent_txid, Some(spending_txid.to_vec()));
+        assert_eq!(prepared[0].note, Some(vec![1, 2, 3]));
+        let sapling_rows: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM notes WHERE note_type = 'Sapling'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let ironwood_rows: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM notes WHERE note_type = 'Orchard'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sapling_rows, 1);
+        assert_eq!(ironwood_rows, 1);
+
+        let prepared_again = repo.prepare_note_upserts(account_id, &candidates).unwrap();
+        assert_eq!(prepared_again.len(), 1);
+        assert_eq!(prepared_again[0].id, Some(survivor_id));
+    }
+
+    #[test]
+    fn canonical_received_notes_keep_pool_and_output_identity() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Deposit identity".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let txid = vec![0x42; 32];
+
+        insert_received_note(
+            &repo,
+            account_id,
+            txid.clone(),
+            NoteType::Sapling,
+            0,
+            10,
+            100,
+            None,
+            None,
+            false,
+            10,
+        );
+        insert_received_note(
+            &repo,
+            account_id,
+            txid.clone(),
+            NoteType::Ironwood,
+            0,
+            20,
+            100,
+            None,
+            None,
+            false,
+            11,
+        );
+        insert_received_note(
+            &repo,
+            account_id,
+            txid,
+            NoteType::Sapling,
+            1,
+            30,
+            100,
+            None,
+            None,
+            false,
+            12,
+        );
+
+        let received = repo.get_canonical_received_notes(account_id).unwrap();
+        assert_eq!(received.len(), 3);
+        assert!(received
+            .iter()
+            .any(|note| note.note_type == NoteType::Sapling && note.output_index == 0));
+        assert!(received
+            .iter()
+            .any(|note| note.note_type == NoteType::Ironwood && note.output_index == 0));
+        assert!(received
+            .iter()
+            .any(|note| note.note_type == NoteType::Sapling && note.output_index == 1));
+    }
+
+    #[test]
+    fn canonical_received_notes_prioritize_unconfirmed_outputs() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Deposit ordering".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let confirmed_txid = vec![0x61; 32];
+        let unconfirmed_txid = vec![0x62; 32];
+        repo.upsert_transaction(&hex::encode(&confirmed_txid), 100, 1_000, 0)
+            .unwrap();
+        repo.upsert_transaction(&hex::encode(&unconfirmed_txid), 0, 2_000, 0)
+            .unwrap();
+        insert_received_note(
+            &repo,
+            account_id,
+            confirmed_txid,
+            NoteType::Sapling,
+            0,
+            100,
+            100,
+            None,
+            None,
+            false,
+            30,
+        );
+        insert_received_note(
+            &repo,
+            account_id,
+            unconfirmed_txid,
+            NoteType::Sapling,
+            0,
+            200,
+            0,
+            None,
+            None,
+            false,
+            31,
+        );
+
+        let received = repo.get_canonical_received_notes(account_id).unwrap();
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0].height, 0);
+        assert_eq!(received[0].timestamp, Some(2_000));
+        assert_eq!(received[1].height, 100);
+    }
+
+    #[test]
+    fn canonical_received_notes_reject_conflicting_duplicate_values() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Conflicting deposit".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let txid = vec![0x33; 32];
+        insert_received_note(
+            &repo,
+            account_id,
+            txid.clone(),
+            NoteType::Sapling,
+            0,
+            100,
+            10,
+            None,
+            None,
+            false,
+            20,
+        );
+        insert_received_note(
+            &repo,
+            account_id,
+            txid,
+            NoteType::Sapling,
+            0,
+            200,
+            10,
+            None,
+            None,
+            false,
+            21,
+        );
+
+        let error = repo.get_canonical_received_notes(account_id).unwrap_err();
+        assert!(error.to_string().contains("Conflicting values"));
+    }
+
+    #[test]
     fn test_get_address_by_index_scope_is_explicit() {
         let db = test_db();
         let repo = Repository::new(&db);
@@ -5128,6 +9917,7 @@ mod tests {
             key_id: Some(key_id),
             account_id,
             diversifier_index: 7,
+            diversifier_index_88: None,
             address: "zs1scopeexternal000000000000000000000000000000000000000000".to_string(),
             address_type: AddressType::Sapling,
             label: None,
@@ -5140,6 +9930,7 @@ mod tests {
             key_id: Some(key_id),
             account_id,
             diversifier_index: 7,
+            diversifier_index_88: None,
             address: "zs1scopeinternal000000000000000000000000000000000000000000".to_string(),
             address_type: AddressType::Sapling,
             label: None,
@@ -5172,6 +9963,411 @@ mod tests {
             .unwrap();
         assert_eq!(default_lookup.address, external.address);
         assert_eq!(default_lookup.address_scope, AddressScope::External);
+    }
+
+    #[test]
+    fn address_ownership_repair_changes_only_proven_ownership_fields() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Ownership repair".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let original = Address {
+            id: None,
+            key_id: None,
+            account_id,
+            diversifier_index: 12,
+            diversifier_index_88: None,
+            address: "zs1ownershiprepair00000000000000000000000000000000000000000".to_string(),
+            address_type: AddressType::Sapling,
+            label: Some("Savings".to_string()),
+            created_at: 123,
+            color_tag: ColorTag::Blue,
+            address_scope: AddressScope::External,
+        };
+        repo.upsert_address(&original).unwrap();
+
+        let mut repaired = original.clone();
+        repaired.key_id = Some(99);
+        repaired.diversifier_index = u32::MAX;
+        repaired.diversifier_index_88 = Some([9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1]);
+        repaired.address_type = AddressType::Ironwood;
+        repaired.label = None;
+        repaired.created_at = 999;
+        repaired.color_tag = ColorTag::Red;
+        repaired.address_scope = AddressScope::Internal;
+        repo.repair_address_ownership(&repaired).unwrap();
+
+        let stored = repo
+            .get_address_by_string(account_id, &original.address)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.key_id, Some(99));
+        assert_eq!(stored.address_type, AddressType::Ironwood);
+        assert_eq!(stored.address_scope, AddressScope::Internal);
+        assert_eq!(stored.diversifier_index_88, repaired.diversifier_index_88);
+        assert_eq!(stored.diversifier_index, 12);
+        assert_eq!(stored.label.as_deref(), Some("Savings"));
+        assert_eq!(stored.created_at, 123);
+        assert_eq!(stored.color_tag, ColorTag::Blue);
+
+        let mut unavailable = repaired;
+        unavailable.address = "zs1missingownershiptarget".to_string();
+        assert!(repo.repair_address_ownership(&unavailable).is_err());
+    }
+
+    #[test]
+    fn address_display_preferences_are_scoped_and_reversible() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Address preferences".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let other_account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Other account".to_string(),
+                created_at: 2,
+            })
+            .unwrap();
+        let address = Address {
+            id: None,
+            key_id: None,
+            account_id,
+            diversifier_index: 3,
+            diversifier_index_88: None,
+            address: "zs1displaypreferences0000000000000000000000000000000000000000".to_string(),
+            address_type: AddressType::Sapling,
+            label: None,
+            created_at: 3,
+            color_tag: ColorTag::None,
+            address_scope: AddressScope::External,
+        };
+        repo.upsert_address(&address).unwrap();
+        let address_id = repo
+            .get_address_by_string(account_id, &address.address)
+            .unwrap()
+            .unwrap()
+            .id
+            .unwrap();
+
+        assert!(repo
+            .get_address_display_preferences(account_id)
+            .unwrap()
+            .is_empty());
+
+        repo.set_address_pinned(account_id, address_id, true)
+            .unwrap();
+        assert_eq!(
+            repo.get_address_display_preferences(account_id).unwrap(),
+            vec![AddressDisplayPreference {
+                address_id,
+                is_pinned: true,
+                is_archived: false,
+            }]
+        );
+
+        repo.set_address_archived(account_id, address_id, true)
+            .unwrap();
+        assert_eq!(
+            repo.get_address_display_preferences(account_id).unwrap(),
+            vec![AddressDisplayPreference {
+                address_id,
+                is_pinned: false,
+                is_archived: true,
+            }]
+        );
+
+        repo.set_address_pinned(account_id, address_id, true)
+            .unwrap();
+        assert_eq!(
+            repo.get_address_display_preferences(account_id).unwrap(),
+            vec![AddressDisplayPreference {
+                address_id,
+                is_pinned: true,
+                is_archived: false,
+            }]
+        );
+        assert!(repo
+            .set_address_archived(other_account_id, address_id, true)
+            .is_err());
+    }
+
+    #[test]
+    fn next_address_sequence_uses_max_path_and_recovers_poisoned_maximum() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Address sequence recovery".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let key_id = 42_i64;
+
+        for (sequence, address) in [(3, "zs1sequence-three"), (5, "zs1sequence-five")] {
+            repo.upsert_address(&Address {
+                id: None,
+                key_id: Some(key_id),
+                account_id,
+                diversifier_index: sequence,
+                diversifier_index_88: None,
+                address: address.to_string(),
+                address_type: AddressType::Sapling,
+                label: None,
+                created_at: 1,
+                color_tag: ColorTag::None,
+                address_scope: AddressScope::External,
+            })
+            .unwrap();
+        }
+
+        // Ordinary allocation preserves the established monotonically
+        // increasing display sequence without searching historical gaps.
+        assert_eq!(
+            repo.get_next_diversifier_index_for_scope_and_type(
+                account_id,
+                key_id,
+                AddressScope::External,
+                AddressType::Sapling,
+            )
+            .unwrap(),
+            6
+        );
+
+        repo.upsert_address(&Address {
+            id: None,
+            key_id: Some(key_id),
+            account_id,
+            diversifier_index: u32::MAX,
+            diversifier_index_88: None,
+            address: "zs1sequence-poisoned-max".to_string(),
+            address_type: AddressType::Sapling,
+            label: None,
+            created_at: 1,
+            color_tag: ColorTag::None,
+            address_scope: AddressScope::External,
+        })
+        .unwrap();
+
+        // Only the exceptional maximum value activates gap recovery.
+        assert_eq!(
+            repo.get_next_diversifier_index_for_scope_and_type(
+                account_id,
+                key_id,
+                AddressScope::External,
+                AddressType::Sapling,
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn address_indices_are_tracked_independently_per_pool() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Pool Index Test".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let key_id = 43_i64;
+
+        assert_eq!(
+            repo.get_next_diversifier_index_for_scope_and_type(
+                account_id,
+                key_id,
+                AddressScope::External,
+                AddressType::Ironwood,
+            )
+            .unwrap(),
+            0
+        );
+
+        for address in [
+            Address {
+                id: None,
+                key_id: Some(key_id),
+                account_id,
+                diversifier_index: 7,
+                diversifier_index_88: None,
+                address: "zs1poolindex0000000000000000000000000000000000000000000000".to_string(),
+                address_type: AddressType::Sapling,
+                label: None,
+                created_at: 1,
+                color_tag: ColorTag::None,
+                address_scope: AddressScope::External,
+            },
+            Address {
+                id: None,
+                key_id: Some(key_id),
+                account_id,
+                diversifier_index: 2,
+                diversifier_index_88: None,
+                address: "pirate1poolindex00000000000000000000000000000000000000000000".to_string(),
+                address_type: AddressType::Ironwood,
+                label: None,
+                created_at: 1,
+                color_tag: ColorTag::None,
+                address_scope: AddressScope::External,
+            },
+        ] {
+            repo.upsert_address(&address).unwrap();
+        }
+
+        assert_eq!(
+            repo.get_current_diversifier_index_for_scope_and_type(
+                account_id,
+                key_id,
+                AddressScope::External,
+                AddressType::Sapling,
+            )
+            .unwrap(),
+            7
+        );
+        assert_eq!(
+            repo.get_next_diversifier_index_for_scope_and_type(
+                account_id,
+                key_id,
+                AddressScope::External,
+                AddressType::Ironwood,
+            )
+            .unwrap(),
+            3
+        );
+        assert!(repo
+            .get_address_by_index_for_scope_and_type(
+                account_id,
+                key_id,
+                2,
+                AddressScope::External,
+                AddressType::Sapling,
+            )
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            repo.get_address_by_index_for_scope_and_type(
+                account_id,
+                key_id,
+                2,
+                AddressScope::External,
+                AddressType::Ironwood,
+            )
+            .unwrap()
+            .unwrap()
+            .address_type,
+            AddressType::Ironwood
+        );
+    }
+
+    #[test]
+    fn full_diversifier_allocation_crosses_u32_without_scanning() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Full diversifier test".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let key_id = 77;
+        let mut last_index = [0u8; 11];
+        last_index[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        repo.upsert_address(&Address {
+            id: None,
+            key_id: Some(key_id),
+            account_id,
+            diversifier_index: 4096,
+            diversifier_index_88: Some(last_index),
+            address: "pirate1-full-index-before-u32-boundary".to_string(),
+            address_type: AddressType::Ironwood,
+            label: None,
+            created_at: 1,
+            color_tag: ColorTag::None,
+            address_scope: AddressScope::External,
+        })
+        .unwrap();
+
+        let allocated = repo
+            .allocate_next_diversified_address(
+                account_id,
+                key_id,
+                AddressScope::External,
+                AddressType::Ironwood,
+                |sequence, index| {
+                    assert_eq!(sequence, 4097);
+                    assert_eq!(index, [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+                    Ok(Address {
+                        id: None,
+                        key_id: Some(key_id),
+                        account_id,
+                        diversifier_index: sequence,
+                        diversifier_index_88: Some(index),
+                        address: "pirate1-full-index-after-u32-boundary".to_string(),
+                        address_type: AddressType::Ironwood,
+                        label: None,
+                        created_at: 2,
+                        color_tag: ColorTag::None,
+                        address_scope: AddressScope::External,
+                    })
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            allocated.diversifier_index_88,
+            Some([0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn full_diversifier_allocation_reports_true_exhaustion() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Exhausted diversifier test".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let key_id = 78;
+        repo.upsert_address(&Address {
+            id: None,
+            key_id: Some(key_id),
+            account_id,
+            diversifier_index: 1,
+            diversifier_index_88: Some([u8::MAX; 11]),
+            address: "pirate1-full-index-exhausted".to_string(),
+            address_type: AddressType::Ironwood,
+            label: None,
+            created_at: 1,
+            color_tag: ColorTag::None,
+            address_scope: AddressScope::External,
+        })
+        .unwrap();
+
+        let result = repo.allocate_next_diversified_address(
+            account_id,
+            key_id,
+            AddressScope::External,
+            AddressType::Ironwood,
+            |_, _| unreachable!("the builder must not run after index exhaustion"),
+        );
+        assert!(matches!(result, Err(Error::Validation(message)) if message.contains("exhausted")));
     }
 
     #[test]
@@ -5209,6 +10405,272 @@ mod tests {
             loaded.1, plaintext_frontier,
             "Decrypted frontier should match original"
         );
+    }
+
+    #[test]
+    fn birthday_lowering_preserves_a_newer_correction_and_key_material() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Concurrent birthday correction".into(),
+                created_at: 1,
+            })
+            .unwrap();
+        let key_id = insert_spendable_account_key(&repo, account_id, 500);
+        let original = repo.get_account_key_by_id(key_id).unwrap().unwrap();
+        // A caller decided to lower 500 to 200, but recovery persisted 100
+        // before that caller wrote. Applying the stale decision must keep 100.
+        repo.lower_account_key_birthday(key_id, 100).unwrap();
+        repo.lower_account_key_birthday(key_id, 200).unwrap();
+        let updated = repo.get_account_key_by_id(key_id).unwrap().unwrap();
+        assert_eq!(updated.birthday_height, 100);
+        assert_eq!(updated.sapling_extsk, original.sapling_extsk);
+        assert_eq!(updated.sapling_dfvk, original.sapling_dfvk);
+        assert_eq!(updated.key_type, original.key_type);
+    }
+
+    #[test]
+    fn birthday_recovery_restores_validation_of_older_notes_in_both_pools() {
+        for pool in [NoteType::Sapling, NoteType::Ironwood] {
+            let db = test_db();
+            let repo = Repository::new(&db);
+            let account_id = repo
+                .insert_account(&Account {
+                    id: None,
+                    name: "Birthday recovery".into(),
+                    created_at: 1,
+                })
+                .unwrap();
+            let owner = insert_spendable_account_key(&repo, account_id, 500);
+            let unrelated = insert_spendable_account_key(&repo, account_id, 800);
+            let note = NoteRecord {
+                id: None,
+                account_id,
+                key_id: Some(owner),
+                note_type: pool,
+                value: 100_000,
+                nullifier: vec![0x31; 32],
+                commitment: vec![0x32; 32],
+                spent: false,
+                height: 100,
+                txid: vec![0x33; 32],
+                output_index: 0,
+                address_id: None,
+                spent_txid: None,
+                diversifier: None,
+                note: None,
+                position: None,
+                memo: None,
+            };
+            repo.insert_note(&note).unwrap();
+            let mut pending = note.clone();
+            pending.height = 0;
+            pending.txid = vec![0x34; 32];
+            pending.nullifier = vec![0x35; 32];
+            repo.insert_note(&pending).unwrap();
+            let storage = crate::SpendabilityStateStorage::new(&db);
+            storage.mark_validated(600, 590).unwrap();
+            assert_eq!(
+                repo.check_witnesses(account_id, 590, 500)
+                    .unwrap()
+                    .considered_notes,
+                0
+            );
+
+            repo.ensure_note_birthday_recovery_migration(account_id)
+                .unwrap();
+            assert_eq!(
+                repo.get_account_key_by_id(owner)
+                    .unwrap()
+                    .unwrap()
+                    .birthday_height,
+                100
+            );
+            assert_eq!(
+                repo.get_account_key_by_id(unrelated)
+                    .unwrap()
+                    .unwrap()
+                    .birthday_height,
+                800
+            );
+            let state = storage.load_state().unwrap();
+            assert!(!state.spendable);
+            assert!(!state.rescan_required);
+            assert!(state.repair_queued);
+            assert_eq!(state.repair_from_height, 100);
+            assert_eq!(state.validated_anchor_height, 590);
+            let check = repo.check_witnesses(account_id, 590, 100).unwrap();
+            assert_eq!(check.considered_notes, 1);
+            assert_eq!(check.sapling_missing + check.orchard_missing, 1);
+            assert!(!check.repair_ranges.is_empty());
+            let notes = repo.get_unspent_notes(account_id).unwrap();
+            assert_eq!(notes.len(), 2);
+            assert!(notes.iter().all(|n| !n.spent && n.key_id == Some(owner)));
+            assert!(notes.iter().any(|n| n.nullifier == note.nullifier));
+
+            repo.ensure_note_birthday_recovery_migration(account_id)
+                .unwrap();
+            assert_eq!(storage.load_state().unwrap().updated_at, state.updated_at);
+        }
+    }
+
+    #[test]
+    fn birthday_recovery_defers_unkeyed_wallets_and_preserves_rescan_obligations() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Legacy recovery".into(),
+                created_at: 1,
+            })
+            .unwrap();
+        // Legacy rows without a key association still establish history; spent
+        // rows matter too, but recovery must never turn them back into funds.
+        insert_received_note(
+            &repo,
+            account_id,
+            vec![0x41; 32],
+            NoteType::Sapling,
+            0,
+            100_000,
+            100,
+            None,
+            None,
+            true,
+            0x41,
+        );
+        repo.ensure_note_birthday_recovery_migration(account_id)
+            .unwrap();
+        let first = insert_spendable_account_key(&repo, account_id, 500);
+        let second = insert_spendable_account_key(&repo, account_id, 800);
+        let storage = crate::SpendabilityStateStorage::new(&db);
+        let mut original = storage.load_state().unwrap();
+        original.rescan_required = true;
+        original.required_rescan_from_height = 50;
+        original.key_import_generation = 7;
+        original.repair_from_height = 25;
+        original.sync_interrupted = true;
+        storage.save_state(&original).unwrap();
+
+        repo.ensure_note_birthday_recovery_migration(account_id)
+            .unwrap();
+        for key in [first, second] {
+            assert_eq!(
+                repo.get_account_key_by_id(key)
+                    .unwrap()
+                    .unwrap()
+                    .birthday_height,
+                100
+            );
+        }
+        let recovered = storage.load_state().unwrap();
+        assert!(recovered.rescan_required && recovered.repair_queued && recovered.sync_interrupted);
+        assert_eq!(recovered.required_rescan_from_height, 50);
+        assert_eq!(recovered.key_import_generation, 7);
+        assert_eq!(recovered.repair_from_height, 25);
+        assert_eq!(recovered.reason_code, original.reason_code);
+        assert!(repo.get_unspent_notes(account_id).unwrap().is_empty());
+        assert!(repo.get_account_notes(account_id).unwrap()[0].spent);
+    }
+
+    #[test]
+    fn birthday_recovery_rolls_back_when_validation_cannot_be_gated() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Atomic recovery".into(),
+                created_at: 1,
+            })
+            .unwrap();
+        let key_id = insert_spendable_account_key(&repo, account_id, 500);
+        insert_received_note(
+            &repo,
+            account_id,
+            vec![0x51; 32],
+            NoteType::Sapling,
+            0,
+            100_000,
+            100,
+            None,
+            None,
+            false,
+            0x51,
+        );
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER reject_birthday_gate BEFORE UPDATE ON spendability_state
+            BEGIN SELECT RAISE(ABORT, 'injected gate failure'); END;",
+            )
+            .unwrap();
+        assert!(repo
+            .ensure_note_birthday_recovery_migration(account_id)
+            .is_err());
+        assert_eq!(
+            repo.get_account_key_by_id(key_id)
+                .unwrap()
+                .unwrap()
+                .birthday_height,
+            500
+        );
+        db.conn()
+            .execute_batch("DROP TRIGGER reject_birthday_gate;")
+            .unwrap();
+        repo.ensure_note_birthday_recovery_migration(account_id)
+            .unwrap();
+        assert_eq!(
+            repo.get_wallet_birthday_height(account_id).unwrap(),
+            Some(100)
+        );
+        assert!(
+            crate::SpendabilityStateStorage::new(&db)
+                .load_state()
+                .unwrap()
+                .repair_queued
+        );
+    }
+
+    #[test]
+    fn birthday_recovery_revalidates_notes_hidden_by_an_ignored_zero_birthday() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Unknown birthday".into(),
+                created_at: 1,
+            })
+            .unwrap();
+        let unknown_birthday_key = insert_spendable_account_key(&repo, account_id, 0);
+        insert_spendable_account_key(&repo, account_id, 500);
+        insert_received_note(
+            &repo,
+            account_id,
+            vec![0x61; 32],
+            NoteType::Sapling,
+            0,
+            100_000,
+            100,
+            None,
+            None,
+            false,
+            0x61,
+        );
+        repo.backfill_note_key_id(unknown_birthday_key).unwrap();
+        let storage = crate::SpendabilityStateStorage::new(&db);
+        storage.mark_validated(600, 590).unwrap();
+        repo.ensure_note_birthday_recovery_migration(account_id)
+            .unwrap();
+        assert_eq!(
+            repo.get_wallet_birthday_height(account_id).unwrap(),
+            Some(1)
+        );
+        assert!(!storage.load_state().unwrap().spendable);
+        assert!(storage.load_state().unwrap().repair_queued);
     }
 
     #[test]
@@ -5285,6 +10747,28 @@ mod tests {
             vec![9_000],
             "notes below wallet birthday must not be spendable"
         );
+
+        let storage = crate::SpendabilityStateStorage::new(&db);
+        storage.mark_validated(210, 200).unwrap();
+        repo.ensure_note_birthday_recovery_migration(account_id)
+            .unwrap();
+        assert!(storage.load_state().unwrap().repair_queued);
+        let check = repo.check_witnesses(account_id, 200, 100).unwrap();
+        assert_eq!(check.considered_notes, 2);
+        assert!(
+            check.repair_ranges.is_empty(),
+            "valid existing witnesses need no replay"
+        );
+        let selectable = repo
+            .get_unspent_selectable_notes_at_anchor_filtered(account_id, 200, 10, None, None)
+            .unwrap();
+        assert_eq!(selectable.iter().map(|n| n.value).sum::<u64>(), 16_000);
+        // Only the normal validator releases the latch, not birthday recovery.
+        assert!(!storage.load_state().unwrap().spendable);
+        storage.mark_validated(210, 200).unwrap();
+        repo.ensure_note_birthday_recovery_migration(account_id)
+            .unwrap();
+        assert!(storage.load_state().unwrap().spendable);
     }
 
     #[test]
@@ -5453,8 +10937,402 @@ mod tests {
         assert_eq!(result.orchard_missing, 0);
         assert_eq!(
             result.repair_ranges,
-            vec![(120, 901)],
-            "anchor hydration gaps must queue replay from earliest missing note to anchor+1"
+            vec![(1, 901)],
+            "without a safe tree checkpoint, anchor repair must replay from the wallet birthday"
         );
+    }
+
+    #[test]
+    fn witness_repair_rewinds_before_the_affected_shard() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        for (checkpoint_id, sapling_position, orchard_position) in
+            [(200u32, 65_535i64, 4i64), (300u32, 65_550i64, 8i64)]
+        {
+            db.conn()
+                .execute(
+                    "INSERT INTO sapling_tree_checkpoints (checkpoint_id, position) VALUES (?1, ?2)",
+                    params![checkpoint_id, sapling_position],
+                )
+                .unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO orchard_tree_checkpoints (checkpoint_id, position) VALUES (?1, ?2)",
+                    params![checkpoint_id, orchard_position],
+                )
+                .unwrap();
+        }
+
+        let replay_start = repo
+            .witness_repair_replay_start(350, 100, Some(65_570), None)
+            .unwrap();
+
+        assert_eq!(replay_start, 201);
+    }
+
+    #[test]
+    fn witness_repair_falls_back_to_birthday_without_a_safe_checkpoint() {
+        let db = test_db();
+        let repo = Repository::new(&db);
+        for table in ["sapling_tree_checkpoints", "orchard_tree_checkpoints"] {
+            db.conn()
+                .execute(
+                    &format!(
+                        "INSERT INTO {} (checkpoint_id, position) VALUES (300, 65550)",
+                        table
+                    ),
+                    [],
+                )
+                .unwrap();
+        }
+
+        assert_eq!(
+            repo.witness_repair_replay_start(350, 120, Some(65_570), None)
+                .unwrap(),
+            120
+        );
+    }
+
+    #[test]
+    fn ironwood_parent_tag_change_preserves_primary_seed_without_replay() {
+        const MNEMONIC: &str =
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Ironwood ancestry seed".into(),
+                created_at: 1,
+            })
+            .unwrap();
+        let sapling = ExtendedSpendingKey::from_mnemonic_with_account(
+            MNEMONIC,
+            pirate_params::NetworkType::Mainnet,
+            0,
+        )
+        .unwrap();
+        let seed = ExtendedSpendingKey::seed_bytes_from_mnemonic(MNEMONIC).unwrap();
+        let ironwood = IronwoodExtendedSpendingKey::master(&seed)
+            .unwrap()
+            .derive_account(141, 0)
+            .unwrap();
+        let secret = WalletSecret {
+            wallet_id: "ironwood-ancestry-seed".into(),
+            account_id,
+            extsk: sapling.to_bytes(),
+            dfvk: Some(sapling.to_extended_fvk().to_bytes()),
+            orchard_extsk: Some(ironwood.to_bytes()),
+            sapling_ivk: None,
+            orchard_ivk: None,
+            encrypted_mnemonic: Some(MNEMONIC.as_bytes().to_vec()),
+            mnemonic_language: None,
+            created_at: 1,
+        };
+        let historical = with_historical_ironwood_parent_tag(AccountKey {
+            id: None,
+            account_id,
+            key_type: KeyType::ImportSpend,
+            key_scope: KeyScope::Account,
+            label: Some("Previously imported account".into()),
+            birthday_height: 10,
+            created_at: 1,
+            spendable: true,
+            sapling_extsk: Some(secret.extsk.clone()),
+            sapling_dfvk: secret.dfvk.clone(),
+            orchard_extsk: secret.orchard_extsk.clone(),
+            orchard_fvk: Some(ironwood.to_extended_fvk().to_bytes()),
+            encrypted_mnemonic: secret.encrypted_mnemonic.clone(),
+        });
+        let historical_id = repo
+            .upsert_account_key(&repo.encrypt_account_key_fields(&historical).unwrap())
+            .unwrap();
+        let (primary_id, replay_required) = repo
+            .reconcile_primary_seed_account_key(&secret, 20)
+            .unwrap();
+        assert_eq!(primary_id, historical_id);
+        assert!(!replay_required);
+        assert!(!repo.seed_key_scan_replay_required().unwrap());
+        let stored = repo.get_account_key_by_id(primary_id).unwrap().unwrap();
+        assert_eq!(stored.key_type, KeyType::Seed);
+        assert_eq!(stored.orchard_extsk, historical.orchard_extsk);
+        assert_eq!(stored.orchard_fvk, historical.orchard_fvk);
+        assert_eq!(stored.birthday_height, 10);
+        assert_eq!(repo.get_account_keys(account_id).unwrap().len(), 1);
+
+        let mut refreshed = stored.clone();
+        assert!(!refresh_account_key_viewing_material(&mut refreshed).unwrap());
+        assert_eq!(refreshed.orchard_fvk, stored.orchard_fvk);
+    }
+
+    #[test]
+    fn seed_key_reconciliation_refreshes_stale_viewing_material() {
+        const MNEMONIC: &str =
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        const OTHER_MNEMONIC: &str =
+            "legal winner thank year wave sausage worth useful legal winner thank yellow";
+
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Stale viewing material".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let sapling_extsk = ExtendedSpendingKey::from_mnemonic_with_account(
+            MNEMONIC,
+            pirate_params::NetworkType::Mainnet,
+            0,
+        )
+        .unwrap();
+        let seed = ExtendedSpendingKey::seed_bytes_from_mnemonic(MNEMONIC).unwrap();
+        let ironwood_extsk = IronwoodExtendedSpendingKey::master(&seed)
+            .unwrap()
+            .derive_account(133, 0)
+            .unwrap();
+        let other_seed = ExtendedSpendingKey::seed_bytes_from_mnemonic(OTHER_MNEMONIC).unwrap();
+        let stale_ironwood_fvk = IronwoodExtendedSpendingKey::master(&other_seed)
+            .unwrap()
+            .derive_account(133, 0)
+            .unwrap()
+            .to_extended_fvk()
+            .to_bytes();
+        let secret = WalletSecret {
+            wallet_id: "stale-viewing-wallet".to_string(),
+            account_id,
+            extsk: sapling_extsk.to_bytes(),
+            dfvk: Some(sapling_extsk.to_extended_fvk().to_bytes()),
+            orchard_extsk: Some(ironwood_extsk.to_bytes()),
+            sapling_ivk: None,
+            orchard_ivk: None,
+            encrypted_mnemonic: Some(MNEMONIC.as_bytes().to_vec()),
+            mnemonic_language: None,
+            created_at: 1,
+        };
+        let encrypted_secret = repo.encrypt_wallet_secret_fields(&secret).unwrap();
+        repo.upsert_wallet_secret(&encrypted_secret).unwrap();
+
+        let stale_key = AccountKey {
+            id: None,
+            account_id,
+            key_type: KeyType::ImportSpend,
+            key_scope: KeyScope::Account,
+            label: Some("Imported account".to_string()),
+            birthday_height: 10,
+            created_at: 1,
+            spendable: true,
+            sapling_extsk: Some(secret.extsk.clone()),
+            sapling_dfvk: Some(vec![0x11; 128]),
+            orchard_extsk: secret.orchard_extsk.clone(),
+            orchard_fvk: Some(stale_ironwood_fvk),
+            encrypted_mnemonic: secret.encrypted_mnemonic.clone(),
+        };
+        let encrypted_key = repo.encrypt_account_key_fields(&stale_key).unwrap();
+        let original_id = repo.upsert_account_key(&encrypted_key).unwrap();
+
+        let (key_id, replay_required) = repo
+            .reconcile_primary_seed_account_key(&secret, 20)
+            .unwrap();
+
+        assert_eq!(key_id, original_id);
+        assert!(replay_required);
+        assert!(repo.seed_key_scan_replay_required().unwrap());
+        let repaired = repo.get_account_key_by_id(key_id).unwrap().unwrap();
+        assert_eq!(repaired.key_type, KeyType::Seed);
+        assert_eq!(repaired.label.as_deref(), Some("Seed"));
+        assert_eq!(
+            repaired.sapling_dfvk,
+            Some(sapling_extsk.to_extended_fvk().to_bytes())
+        );
+        assert_eq!(
+            repaired.orchard_fvk,
+            Some(ironwood_extsk.to_extended_fvk().to_bytes())
+        );
+        assert_eq!(repaired.birthday_height, 10);
+        repo.clear_seed_key_scan_replay_required().unwrap();
+
+        // An earlier rescan lowers the established floor. A later ordinary
+        // read with the original wallet metadata must not raise it again.
+        assert!(
+            !repo
+                .reconcile_primary_seed_account_key(&secret, 5)
+                .unwrap()
+                .1
+        );
+        assert!(
+            !repo
+                .reconcile_primary_seed_account_key(&secret, 20)
+                .unwrap()
+                .1
+        );
+        assert_eq!(
+            repo.get_wallet_birthday_height(account_id).unwrap(),
+            Some(5)
+        );
+        assert_eq!(repo.get_account_keys(account_id).unwrap().len(), 1);
+
+        // Zero means no historical bound, not permission to adopt a later one.
+        repo.reconcile_primary_seed_account_key(&secret, 0).unwrap();
+        repo.reconcile_primary_seed_account_key(&secret, 20)
+            .unwrap();
+        assert_eq!(
+            repo.get_account_key_by_id(key_id)
+                .unwrap()
+                .unwrap()
+                .birthday_height,
+            0
+        );
+        insert_spendable_account_key(&repo, account_id, 100);
+        assert_eq!(
+            repo.get_wallet_birthday_height(account_id).unwrap(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn seed_key_reconciliation_joins_the_callers_transaction() {
+        const MNEMONIC: &str =
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Atomic provisioning".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let sapling_extsk = ExtendedSpendingKey::from_mnemonic_with_account(
+            MNEMONIC,
+            pirate_params::NetworkType::Mainnet,
+            0,
+        )
+        .unwrap();
+        let secret = WalletSecret {
+            wallet_id: "atomic-provisioning-wallet".to_string(),
+            account_id,
+            extsk: sapling_extsk.to_bytes(),
+            dfvk: Some(sapling_extsk.to_extended_fvk().to_bytes()),
+            orchard_extsk: None,
+            sapling_ivk: None,
+            orchard_ivk: None,
+            encrypted_mnemonic: Some(MNEMONIC.as_bytes().to_vec()),
+            mnemonic_language: None,
+            created_at: 1,
+        };
+
+        let transaction = db.conn().unchecked_transaction().unwrap();
+        let (key_id, replay_required) = repo
+            .reconcile_primary_seed_account_key(&secret, 20)
+            .unwrap();
+        assert!(replay_required);
+        assert!(repo.get_account_key_by_id(key_id).unwrap().is_some());
+
+        transaction.rollback().unwrap();
+        assert!(repo.get_account_key_by_id(key_id).unwrap().is_none());
+        assert!(!repo.seed_key_scan_replay_required().unwrap());
+    }
+
+    #[test]
+    fn seed_key_reconciliation_preserves_a_previous_spending_key() {
+        const CURRENT_MNEMONIC: &str =
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        const PREVIOUS_MNEMONIC: &str =
+            "legal winner thank year wave sausage worth useful legal winner thank yellow";
+
+        let db = test_db();
+        let repo = Repository::new(&db);
+        let account_id = repo
+            .insert_account(&Account {
+                id: None,
+                name: "Changed seed key".to_string(),
+                created_at: 1,
+            })
+            .unwrap();
+        let current_sapling = ExtendedSpendingKey::from_mnemonic_with_account(
+            CURRENT_MNEMONIC,
+            pirate_params::NetworkType::Mainnet,
+            0,
+        )
+        .unwrap();
+        let current_seed = ExtendedSpendingKey::seed_bytes_from_mnemonic(CURRENT_MNEMONIC).unwrap();
+        let current_ironwood = IronwoodExtendedSpendingKey::master(&current_seed)
+            .unwrap()
+            .derive_account(133, 0)
+            .unwrap();
+        let previous_sapling = ExtendedSpendingKey::from_mnemonic_with_account(
+            PREVIOUS_MNEMONIC,
+            pirate_params::NetworkType::Mainnet,
+            0,
+        )
+        .unwrap();
+        let previous_seed =
+            ExtendedSpendingKey::seed_bytes_from_mnemonic(PREVIOUS_MNEMONIC).unwrap();
+        let previous_ironwood = IronwoodExtendedSpendingKey::master(&previous_seed)
+            .unwrap()
+            .derive_account(133, 0)
+            .unwrap();
+        let secret = WalletSecret {
+            wallet_id: "changed-seed-wallet".to_string(),
+            account_id,
+            extsk: current_sapling.to_bytes(),
+            dfvk: Some(current_sapling.to_extended_fvk().to_bytes()),
+            orchard_extsk: Some(current_ironwood.to_bytes()),
+            sapling_ivk: None,
+            orchard_ivk: None,
+            encrypted_mnemonic: Some(CURRENT_MNEMONIC.as_bytes().to_vec()),
+            mnemonic_language: None,
+            created_at: 1,
+        };
+        let encrypted_secret = repo.encrypt_wallet_secret_fields(&secret).unwrap();
+        repo.upsert_wallet_secret(&encrypted_secret).unwrap();
+        let previous_key = AccountKey {
+            id: None,
+            account_id,
+            key_type: KeyType::Seed,
+            key_scope: KeyScope::Account,
+            label: Some("Seed".to_string()),
+            birthday_height: 10,
+            created_at: 1,
+            spendable: true,
+            sapling_extsk: Some(previous_sapling.to_bytes()),
+            sapling_dfvk: Some(vec![0x22; 128]),
+            orchard_extsk: Some(previous_ironwood.to_bytes()),
+            orchard_fvk: Some(vec![0x33; 137]),
+            encrypted_mnemonic: Some(PREVIOUS_MNEMONIC.as_bytes().to_vec()),
+        };
+        let encrypted_key = repo.encrypt_account_key_fields(&previous_key).unwrap();
+        let previous_id = repo.upsert_account_key(&encrypted_key).unwrap();
+
+        let (current_id, replay_required) = repo
+            .reconcile_primary_seed_account_key(&secret, 20)
+            .unwrap();
+
+        assert_ne!(current_id, previous_id);
+        assert!(replay_required);
+        let keys = repo.get_account_keys(account_id).unwrap();
+        assert_eq!(keys.len(), 2);
+        let previous = keys.iter().find(|key| key.id == Some(previous_id)).unwrap();
+        assert_eq!(previous.key_type, KeyType::ImportSpend);
+        assert!(previous.spendable);
+        assert_eq!(previous.sapling_extsk, Some(previous_sapling.to_bytes()));
+        assert_eq!(
+            previous.orchard_fvk,
+            Some(previous_ironwood.to_extended_fvk().to_bytes())
+        );
+        let current = keys.iter().find(|key| key.id == Some(current_id)).unwrap();
+        assert_eq!(current.key_type, KeyType::Seed);
+        assert_eq!(current.sapling_extsk, Some(current_sapling.to_bytes()));
+        assert_eq!(current.orchard_extsk, Some(current_ironwood.to_bytes()));
+
+        let (second_id, second_replay_required) = repo
+            .reconcile_primary_seed_account_key(&secret, 20)
+            .unwrap();
+        assert_eq!(second_id, current_id);
+        assert!(second_replay_required);
+        assert_eq!(repo.get_account_keys(account_id).unwrap().len(), 2);
     }
 }

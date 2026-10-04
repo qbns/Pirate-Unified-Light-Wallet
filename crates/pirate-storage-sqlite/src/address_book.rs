@@ -3,6 +3,7 @@
 //! Provides CRUD operations for contact addresses with rich metadata.
 
 use crate::error::{Error, Result};
+use pirate_core::keys::{IronwoodPaymentAddress, PaymentAddress};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +12,40 @@ pub const MAX_LABEL_LENGTH: usize = 100;
 
 /// Maximum notes length
 pub const MAX_NOTES_LENGTH: usize = 500;
+
+/// Default donation contacts, in display order (general fund first).
+pub const DONATION_CONTACTS: [(&str, &str, &str); 2] = [
+    (
+        "zs1ymgqg9dnt20q3y6lk8za2a7cq53evmqwy4lvnfruq5z4z9g3tj8znejw28e39r64yakgvcgurv2",
+        "Pirate Chain's General Donation Fund",
+        "The official address for the Pirate Chain general fund",
+    ),
+    (
+        "zs15v92wrnvuwlrdvsm88prkhazhthkeu3p4ts09jw73mnedlrxm7xydxwc2um4l28qan7n5ln95jk",
+        "Pirate Chain's Development Donation Fund",
+        "The official address for the Pirate Chain development fund",
+    ),
+];
+
+/// Donation contacts lead other pinned contacts, without overriding unpinning.
+pub fn compare_contacts(a: &AddressBookEntry, b: &AddressBookEntry) -> std::cmp::Ordering {
+    let rank = |entry: &AddressBookEntry| {
+        DONATION_CONTACTS
+            .iter()
+            .position(|contact| contact.0 == entry.address)
+            .unwrap_or(DONATION_CONTACTS.len())
+    };
+    b.is_favorite
+        .cmp(&a.is_favorite)
+        .then_with(|| {
+            if a.is_favorite {
+                rank(a).cmp(&rank(b))
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .then_with(|| a.label.cmp(&b.label))
+}
 
 /// Color tag for address book entries
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,7 +146,7 @@ pub struct AddressBookEntry {
     pub id: i64,
     /// Wallet ID this entry belongs to
     pub wallet_id: String,
-    /// Sapling address (zs1...)
+    /// A valid Sapling or Ironwood payment address.
     pub address: String,
     /// Display label
     pub label: String,
@@ -186,6 +221,34 @@ impl AddressBookEntry {
 pub struct AddressBookStorage;
 
 impl AddressBookStorage {
+    /// Seed once per wallet, preserving subsequent edits and deletions.
+    pub fn ensure_default_contacts(conn: &Connection, wallet_id: &str) -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS address_book_defaults (
+            wallet_id TEXT PRIMARY KEY NOT NULL
+        )",
+        )?;
+        let tx = conn.unchecked_transaction()?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO address_book_defaults(wallet_id) VALUES (?1)",
+            [wallet_id],
+        )?;
+        if inserted != 0 {
+            for (address, label, notes) in DONATION_CONTACTS {
+                if !Self::exists(&tx, wallet_id, address)? {
+                    let entry =
+                        AddressBookEntry::new(wallet_id.into(), address.into(), label.into())
+                            .with_notes(notes.into())
+                            .with_color_tag(ColorTag::Yellow)
+                            .with_favorite(true);
+                    Self::insert(&tx, &entry)?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Create address_book table
     pub fn create_table(conn: &Connection) -> Result<()> {
         conn.execute(
@@ -248,9 +311,11 @@ impl AddressBookStorage {
                 )));
             }
         }
-        if !entry.address.starts_with("zs1") {
+        if PaymentAddress::decode_any_network(&entry.address).is_err()
+            && IronwoodPaymentAddress::decode_any_network(&entry.address).is_err()
+        {
             return Err(Error::Validation(
-                "Address must be a Sapling address (zs1...)".to_string(),
+                "Enter a valid Sapling or Ironwood address.".to_string(),
             ));
         }
 
@@ -618,6 +683,8 @@ impl AddressBookStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pirate_core::keys::{ExtendedSpendingKey, IronwoodExtendedSpendingKey};
+    use pirate_params::NetworkType;
     use rusqlite::Connection;
 
     fn setup_db() -> Connection {
@@ -627,13 +694,118 @@ mod tests {
     }
 
     #[test]
+    fn donation_defaults_are_valid_pinned_yellow_and_seeded_once_per_wallet() {
+        let conn = setup_db();
+        AddressBookStorage::ensure_default_contacts(&conn, "existing").unwrap();
+        AddressBookStorage::ensure_default_contacts(&conn, "existing").unwrap();
+        let mut entries = AddressBookStorage::list(&conn, "existing").unwrap();
+        entries.sort_by(compare_contacts);
+        assert_eq!(entries.len(), 2);
+        for (entry, (address, label, notes)) in entries.iter().zip(DONATION_CONTACTS) {
+            assert_eq!(entry.address, address);
+            assert_eq!(entry.label, label);
+            assert_eq!(entry.notes.as_deref(), Some(notes));
+            assert!(entry.is_favorite);
+            assert_eq!(entry.color_tag, ColorTag::Yellow);
+        }
+        AddressBookStorage::delete(&conn, "existing", entries[0].id).unwrap();
+        entries[1].label = "My custom label".into();
+        entries[1].is_favorite = false;
+        entries[1].color_tag = ColorTag::Blue;
+        AddressBookStorage::update(&conn, &entries[1]).unwrap();
+        AddressBookStorage::ensure_default_contacts(&conn, "existing").unwrap();
+        let remaining = AddressBookStorage::list(&conn, "existing").unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].label, "My custom label");
+        assert!(!remaining[0].is_favorite);
+        assert_eq!(remaining[0].color_tag, ColorTag::Blue);
+        AddressBookStorage::ensure_default_contacts(&conn, "new").unwrap();
+        assert_eq!(AddressBookStorage::count(&conn, "new").unwrap(), 2);
+    }
+
+    #[test]
+    fn donation_defaults_preserve_existing_contact_and_other_contacts() {
+        let conn = setup_db();
+        let existing = AddressBookEntry::new(
+            "wallet".into(),
+            DONATION_CONTACTS[0].0.into(),
+            "My saved fund".into(),
+        );
+        AddressBookStorage::insert(&conn, &existing).unwrap();
+        let other = AddressBookEntry::new("wallet".into(), sapling_address(0), "Alice".into());
+        AddressBookStorage::insert(&conn, &other).unwrap();
+        AddressBookStorage::ensure_default_contacts(&conn, "wallet").unwrap();
+        assert_eq!(AddressBookStorage::count(&conn, "wallet").unwrap(), 3);
+        assert_eq!(
+            AddressBookStorage::get_label_for_address(&conn, "wallet", DONATION_CONTACTS[0].0)
+                .unwrap()
+                .as_deref(),
+            Some("My saved fund")
+        );
+    }
+
+    fn sapling_address(index: u32) -> String {
+        ExtendedSpendingKey::from_mnemonic(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .unwrap()
+        .to_extended_fvk()
+        .derive_address(index)
+        .encode()
+    }
+
+    #[test]
+    fn accepts_shielded_addresses_and_rejects_corrupted_payloads() {
+        let conn = setup_db();
+        let sapling = ExtendedSpendingKey::from_mnemonic(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .unwrap()
+        .to_extended_fvk()
+        .derive_address(0);
+        let ironwood = IronwoodExtendedSpendingKey::master(&[7; 32])
+            .unwrap()
+            .to_extended_fvk()
+            .default_address();
+        for network in [
+            NetworkType::Mainnet,
+            NetworkType::Testnet,
+            NetworkType::Regtest,
+        ] {
+            for address in [
+                sapling.encode_for_network(network),
+                ironwood.encode_for_network(network).unwrap(),
+            ] {
+                let entry =
+                    AddressBookEntry::new("wallet".into(), address.clone(), "Recipient".into());
+                AddressBookStorage::insert(&conn, &entry).unwrap();
+                let mut corrupted = address.clone();
+                let last = corrupted.pop().unwrap();
+                corrupted.push(if last == 'q' { 'p' } else { 'q' });
+                let invalid = AddressBookEntry::new("wallet".into(), corrupted, "Invalid".into());
+                assert!(AddressBookStorage::insert(&conn, &invalid).is_err());
+            }
+        }
+        for invalid in [
+            "zs1anything",
+            "pirate1anything",
+            "zs1qqqqqq",
+            "not an address",
+        ] {
+            let entry = AddressBookEntry::new("wallet".into(), invalid.into(), "Invalid".into());
+            assert!(AddressBookStorage::insert(&conn, &entry).is_err());
+        }
+        assert_eq!(AddressBookStorage::count(&conn, "wallet").unwrap(), 6);
+    }
+
+    #[test]
     fn test_insert_and_get() {
         let conn = setup_db();
         let wallet_id = "test_wallet";
 
         let entry = AddressBookEntry::new(
             wallet_id.to_string(),
-            "zs1test1234567890abcdef1234567890abcdef1234567890abcdef1234567890abc".to_string(),
+            sapling_address(0),
             "Alice".to_string(),
         )
         .with_notes("Coffee fund".to_string())
@@ -657,7 +829,7 @@ mod tests {
 
         let mut entry = AddressBookEntry::new(
             wallet_id.to_string(),
-            "zs1test1234567890abcdef1234567890abcdef1234567890abcdef1234567890abc".to_string(),
+            sapling_address(0),
             "Alice".to_string(),
         );
 
@@ -682,7 +854,7 @@ mod tests {
 
         let entry = AddressBookEntry::new(
             wallet_id.to_string(),
-            "zs1test1234567890abcdef1234567890abcdef1234567890abcdef1234567890abc".to_string(),
+            sapling_address(0),
             "Alice".to_string(),
         );
 
@@ -701,14 +873,10 @@ mod tests {
         let entries = vec![
             AddressBookEntry::new(
                 wallet_id.to_string(),
-                "zs1alice234567890abcdef1234567890abcdef1234567890abcdef1234567890ab".to_string(),
+                sapling_address(0),
                 "Alice".to_string(),
             ),
-            AddressBookEntry::new(
-                wallet_id.to_string(),
-                "zs1bob56789012345abcdef1234567890abcdef1234567890abcdef1234567890ab".to_string(),
-                "Bob".to_string(),
-            ),
+            AddressBookEntry::new(wallet_id.to_string(), sapling_address(1), "Bob".to_string()),
         ];
 
         for entry in &entries {
@@ -730,7 +898,7 @@ mod tests {
 
         let entry = AddressBookEntry::new(
             wallet_id.to_string(),
-            "zs1test1234567890abcdef1234567890abcdef1234567890abcdef1234567890abc".to_string(),
+            sapling_address(0),
             "Alice".to_string(),
         );
 
@@ -755,7 +923,7 @@ mod tests {
     fn test_mark_used() {
         let conn = setup_db();
         let wallet_id = "test_wallet";
-        let address = "zs1test1234567890abcdef1234567890abcdef1234567890abcdef1234567890abc";
+        let address = &sapling_address(0);
 
         let entry = AddressBookEntry::new(
             wallet_id.to_string(),
@@ -779,7 +947,7 @@ mod tests {
     fn test_get_label_for_address() {
         let conn = setup_db();
         let wallet_id = "test_wallet";
-        let address = "zs1test1234567890abcdef1234567890abcdef1234567890abcdef1234567890abc";
+        let address = &sapling_address(0);
 
         let entry = AddressBookEntry::new(
             wallet_id.to_string(),
@@ -803,11 +971,8 @@ mod tests {
         let wallet_id = "test_wallet";
 
         // Empty label
-        let entry = AddressBookEntry::new(
-            wallet_id.to_string(),
-            "zs1test1234567890abcdef1234567890abcdef1234567890abcdef1234567890abc".to_string(),
-            "".to_string(),
-        );
+        let entry =
+            AddressBookEntry::new(wallet_id.to_string(), sapling_address(0), "".to_string());
         assert!(AddressBookStorage::insert(&conn, &entry).is_err());
 
         // Invalid address
@@ -821,7 +986,7 @@ mod tests {
         // Label too long
         let entry = AddressBookEntry::new(
             wallet_id.to_string(),
-            "zs1test1234567890abcdef1234567890abcdef1234567890abcdef1234567890abc".to_string(),
+            sapling_address(0),
             "x".repeat(MAX_LABEL_LENGTH + 1),
         );
         assert!(AddressBookStorage::insert(&conn, &entry).is_err());

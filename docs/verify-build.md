@@ -1,6 +1,6 @@
 # Verify Builds
 
-This document describes how to verify published Pirate Unified Wallet artifacts and how to reproduce repository outputs locally.
+This document describes how to verify published Stashi Wallet artifacts and how to reproduce repository outputs locally.
 
 Release artifacts
 -----------------
@@ -8,32 +8,32 @@ Release artifacts
 The project build scripts currently generate these artifact names:
 
 - Windows
-  - `pirate-unified-wallet-windows-installer.exe`
-  - `pirate-unified-wallet-windows-installer-unsigned.exe`
-  - `pirate-unified-wallet-windows-portable.zip`
-  - `pirate-unified-wallet-windows-portable-unsigned.zip`
+  - `stashi-wallet-windows-installer.exe`
+  - `stashi-wallet-windows-installer-unsigned.exe`
+  - `stashi-wallet-windows-portable.zip`
+  - `stashi-wallet-windows-portable-unsigned.zip`
 - Linux
-  - `pirate-unified-wallet-linux-x86_64.AppImage`
-  - `pirate-unified-wallet.flatpak`
-  - `pirate-unified-wallet-amd64.deb`
+  - `stashi-wallet-linux-x86_64.AppImage`
+  - `stashi-wallet.flatpak`
+  - `stashi-wallet-amd64.deb`
 - macOS
-  - `pirate-unified-wallet-macos.dmg`
-  - `pirate-unified-wallet-macos-unsigned.dmg`
+  - `stashi-wallet-macos.dmg`
+  - `stashi-wallet-macos-unsigned.dmg`
 - Android
-  - `pirate-unified-wallet-android-V8.apk`
-  - `pirate-unified-wallet-android-V8-unsigned.apk`
-  - `pirate-unified-wallet-android-V7.apk`
-  - `pirate-unified-wallet-android-V7-unsigned.apk`
-  - `pirate-unified-wallet-android-x86.apk`
-  - `pirate-unified-wallet-android-x86-unsigned.apk`
-  - `pirate-unified-wallet-android.aab`
-  - `pirate-unified-wallet-android-unsigned.aab`
+  - `stashi-wallet-android-V8.apk`
+  - `stashi-wallet-android-V8-unsigned.apk`
+  - `stashi-wallet-android-V7.apk`
+  - `stashi-wallet-android-V7-unsigned.apk`
+  - `stashi-wallet-android-x86.apk`
+  - `stashi-wallet-android-x86-unsigned.apk`
+  - `stashi-wallet-android.aab`
+  - `stashi-wallet-android-unsigned.aab`
 - iOS
-  - `pirate-unified-wallet-ios.ipa`
-  - `pirate-unified-wallet-ios-unsigned.ipa`
+  - `stashi-wallet-ios.ipa`
+  - `stashi-wallet-ios-unsigned.ipa`
 - Backend
-  - `piratewallet-cli`
-  - `piratewallet-cli.exe`
+  - `stashiwallet-cli`
+  - `stashiwallet-cli.exe`
   - `pirate-qortal-cli`
   - `pirate-qortal-cli.exe`
   - Qortal JNI libraries named `librust-<platform>-<architecture>`
@@ -44,7 +44,7 @@ The project build scripts currently generate these artifact names:
 
 Official GitHub Releases keep user installables at the top level. Developer artifacts, store/test builds, SBOMs, provenance, signatures, and checksums are grouped into release bundles so the download list stays readable.
 
-Each top-level release artifact should be covered by `pirate-unified-wallet-release-metadata.zip`, which includes generated checksums for every published top-level asset.
+Each top-level release artifact should be covered by `stashi-wallet-release-metadata.zip`, which includes generated checksums for every published top-level asset.
 
 Verify an official release
 --------------------------
@@ -52,16 +52,16 @@ Verify an official release
 1. Download the release asset you want and the metadata bundle.
 
 ```bash
-gh release download <tag> -R PirateNetwork/Pirate-Unified-Light-Wallet \
-  -p pirate-unified-wallet-windows-installer.exe \
-  -p pirate-unified-wallet-release-metadata.zip
+gh release download <tag> -R PirateNetwork/Stashi-Wallet \
+  -p stashi-wallet-windows-installer.exe \
+  -p stashi-wallet-release-metadata.zip
 ```
 
 2. Locate the checksum source.
 
 The repository currently supports either:
 
-- per-artifact checksum files such as `pirate-unified-wallet-windows-installer.exe.sha256`
+- per-artifact checksum files such as `stashi-wallet-windows-installer.exe.sha256`
 - checksum bundles whose filenames include `metadata`, `checksum`, or `checksums`
 
 3. Compare the local file hash to the published hash.
@@ -69,29 +69,29 @@ The repository currently supports either:
 Linux:
 
 ```bash
-expected="$(unzip -p pirate-unified-wallet-release-metadata.zip \
-  checksums/pirate-unified-wallet-windows-installer.exe.sha256 | awk '{print $1}')"
-actual="$(sha256sum pirate-unified-wallet-windows-installer.exe | awk '{print $1}')"
+expected="$(unzip -p stashi-wallet-release-metadata.zip \
+  checksums/stashi-wallet-windows-installer.exe.sha256 | awk '{print $1}')"
+actual="$(sha256sum stashi-wallet-windows-installer.exe | awk '{print $1}')"
 test "$expected" = "$actual" && echo MATCH || echo MISMATCH
 ```
 
 macOS:
 
 ```bash
-expected="$(unzip -p pirate-unified-wallet-release-metadata.zip \
-  checksums/pirate-unified-wallet-macos.dmg.sha256 | awk '{print $1}')"
-actual="$(shasum -a 256 pirate-unified-wallet-macos.dmg | awk '{print $1}')"
+expected="$(unzip -p stashi-wallet-release-metadata.zip \
+  checksums/stashi-wallet-macos.dmg.sha256 | awk '{print $1}')"
+actual="$(shasum -a 256 stashi-wallet-macos.dmg | awk '{print $1}')"
 test "$expected" = "$actual" && echo MATCH || echo MISMATCH
 ```
 
 Windows PowerShell:
 
 ```powershell
-$tmp = Join-Path $env:TEMP 'pirate-release-metadata'
+$tmp = Join-Path $env:TEMP 'stashi-wallet-release-metadata'
 Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
-Expand-Archive .\pirate-unified-wallet-release-metadata.zip -DestinationPath $tmp
-$expected = (Get-Content "$tmp\checksums\pirate-unified-wallet-windows-installer.exe.sha256" | Select-Object -First 1).Split()[0].ToLower()
-$actual = (Get-FileHash .\pirate-unified-wallet-windows-installer.exe -Algorithm SHA256).Hash.ToLower()
+Expand-Archive .\stashi-wallet-release-metadata.zip -DestinationPath $tmp
+$expected = (Get-Content "$tmp\checksums\stashi-wallet-windows-installer.exe.sha256" | Select-Object -First 1).Split()[0].ToLower()
+$actual = (Get-FileHash .\stashi-wallet-windows-installer.exe -Algorithm SHA256).Hash.ToLower()
 if ($expected -eq $actual) { 'MATCH' } else { 'MISMATCH' }
 ```
 
@@ -161,11 +161,11 @@ Compare local outputs
 After building locally, hash the artifact and compare it to the published checksum.
 
 ```bash
-sha256sum dist/windows/pirate-unified-wallet-windows-portable-unsigned.zip
-sha256sum dist/linux/pirate-unified-wallet-linux-x86_64.AppImage
-shasum -a 256 dist/macos/pirate-unified-wallet-macos-unsigned.dmg
-sha256sum dist/android/pirate-unified-wallet-android-V8-unsigned.apk
-shasum -a 256 dist/ios/pirate-unified-wallet-ios-unsigned.ipa
+sha256sum dist/windows/stashi-wallet-windows-portable-unsigned.zip
+sha256sum dist/linux/stashi-wallet-linux-x86_64.AppImage
+shasum -a 256 dist/macos/stashi-wallet-macos-unsigned.dmg
+sha256sum dist/android/stashi-wallet-android-V8-unsigned.apk
+shasum -a 256 dist/ios/stashi-wallet-ios-unsigned.ipa
 ```
 
 SBOM and provenance

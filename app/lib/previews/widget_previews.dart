@@ -34,10 +34,7 @@ Widget paySheetPreview() {
 @Preview(name: 'Swap Screen', group: 'Swap', size: Size(390, 844))
 Widget swapScreenPreview() {
   return ProviderScope(
-    child: MaterialApp(
-      theme: PTheme.dark(),
-      home: const SwapScreen(),
-    ),
+    child: MaterialApp(theme: PTheme.dark(), home: const SwapScreen()),
   );
 }
 

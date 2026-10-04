@@ -66,10 +66,11 @@ fi
 # Verify flutter_rust_bridge_codegen is available
 CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
 FRB_CODEGEN="$CARGO_BIN/flutter_rust_bridge_codegen"
-FRB_VERSION="${FRB_CODEGEN_VERSION:-2.11.1}"
-if [ ! -f "$FRB_CODEGEN" ]; then
-    echo -e "${YELLOW}⚠️  flutter_rust_bridge_codegen not found, installing...${NC}"
-    cargo install flutter_rust_bridge_codegen --locked --version "$FRB_VERSION"
+FRB_VERSION="${FRB_CODEGEN_VERSION:-2.13.0}"
+INSTALLED_FRB_VERSION="$("$FRB_CODEGEN" --version 2>/dev/null || true)"
+if [ "$INSTALLED_FRB_VERSION" != "flutter_rust_bridge_codegen $FRB_VERSION" ]; then
+    echo -e "${YELLOW}⚠️  Installing flutter_rust_bridge_codegen $FRB_VERSION to match the runtime...${NC}"
+    cargo install flutter_rust_bridge_codegen --locked --version "$FRB_VERSION" --force
     FRB_CODEGEN="$CARGO_BIN/flutter_rust_bridge_codegen"
 fi
 

@@ -1,6 +1,6 @@
 # Flutter Application
 
-This directory contains the Flutter user interface for Pirate Unified Wallet.
+This directory contains the Flutter user interface for Stashi Wallet.
 
 Contents
 --------

@@ -24,7 +24,7 @@ const int kOrchardTestnetPort = 8067;
 
 /// Regtest endpoint for local development
 const String kRegtestHost = '127.0.0.1';
-const int kRegtestPort = 9067;
+const int kRegtestPort = 45467;
 
 /// Whether TLS is enabled by default
 const bool kDefaultUseTls = false;

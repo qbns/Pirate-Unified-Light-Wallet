@@ -1,14 +1,13 @@
 use super::*;
 use crate::models::{Output, SignedTx};
 use pirate_core::keys::{
-    ExtendedSpendingKey, OrchardExtendedSpendingKey, OrchardPaymentAddress, PaymentAddress,
+    ExtendedSpendingKey, IronwoodExtendedSpendingKey, IronwoodPaymentAddress, PaymentAddress,
 };
 use pirate_core::{
     build_qortal_p2sh_funding_transaction, build_qortal_p2sh_redeem_transaction, Memo,
     QortalP2shFundingPlan, QortalP2shRedeemPlan, QortalRecipient,
 };
 use zcash_keys::address::Address as RecipientAddress;
-use zcash_primitives::transaction::Transaction;
 use zcash_transparent::address::TransparentAddress;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -84,7 +83,7 @@ fn validate_script_bytes(name: &str, bytes: &[u8]) -> Result<()> {
 fn decode_pirate_orchard_address(
     network_type: NetworkType,
     address: &str,
-) -> Result<Option<OrchardPaymentAddress>> {
+) -> Result<Option<IronwoodPaymentAddress>> {
     let expected_prefix = match network_type {
         NetworkType::Mainnet => "pirate1",
         NetworkType::Testnet => "pirate-test1",
@@ -95,9 +94,9 @@ fn decode_pirate_orchard_address(
         return Ok(None);
     }
 
-    OrchardPaymentAddress::decode_any_network(address)
+    IronwoodPaymentAddress::decode_any_network(address)
         .map(Some)
-        .map_err(|e| anyhow!("Invalid Orchard address: {}", e))
+        .map_err(|e| anyhow!("Invalid Ironwood address: {}", e))
 }
 
 fn validate_qortal_funding_input_address(network_type: NetworkType, input: &str) -> Result<()> {
@@ -106,7 +105,7 @@ fn validate_qortal_funding_input_address(network_type: NetworkType, input: &str)
         return Ok(());
     }
 
-    let params = pirate_core::network::PirateNetwork::new(network_type);
+    let params = pirate_core::transaction::PirateNetwork::new(network_type);
     match RecipientAddress::decode(&params, input) {
         Some(RecipientAddress::Sapling(_)) => Ok(()),
         Some(RecipientAddress::Transparent(_))
@@ -123,7 +122,7 @@ fn validate_qortal_redeem_input_address(
     input: &str,
 ) -> Result<TransparentAddress> {
     ensure_non_empty("input", input)?;
-    let params = pirate_core::network::PirateNetwork::new(network_type);
+    let params = pirate_core::transaction::PirateNetwork::new(network_type);
     if let Some(input_address) = RecipientAddress::decode(&params, input) {
         return match input_address {
             RecipientAddress::Transparent(address @ TransparentAddress::ScriptHash(_)) => {
@@ -229,7 +228,7 @@ fn parse_qortal_recipient(
         return Err(anyhow!("output #{} has zero amount", output_index));
     }
 
-    let params = pirate_core::PirateNetwork::new(network_type);
+    let params = pirate_core::transaction::PirateNetwork::new(network_type);
     let memo = output
         .memo
         .as_ref()
@@ -237,7 +236,7 @@ fn parse_qortal_recipient(
         .map(|s| Memo::from_text_truncated(s.clone()));
 
     if let Some(address) = decode_pirate_orchard_address(network_type, &output.addr)? {
-        return Ok(QortalRecipient::Orchard {
+        return Ok(QortalRecipient::Ironwood {
             address: address.inner,
             amount: output.amount,
             memo,
@@ -267,7 +266,7 @@ fn parse_qortal_recipient(
             if let Some(orchard) = orchard.filter(|_| {
                 !address.has_sapling() && !address.has_transparent() && address.unknown().is_empty()
             }) {
-                Ok(QortalRecipient::Orchard {
+                Ok(QortalRecipient::Ironwood {
                     address: orchard,
                     amount: output.amount,
                     memo,
@@ -303,7 +302,7 @@ fn signed_tx_from_core(tx: pirate_core::shielded_builder::SignedShieldedTransact
 
 fn current_orchard_anchor(repo: &Repository, height: u64) -> Result<Option<orchard::tree::Anchor>> {
     repo.resolve_orchard_anchor_from_db_state(height)
-        .map_err(|e| anyhow!("Failed to resolve Orchard anchor: {}", e))
+        .map_err(|e| anyhow!("Failed to resolve Ironwood anchor: {}", e))
 }
 
 fn resolve_fixed_internal_change_index(
@@ -325,37 +324,21 @@ pub async fn qortal_send_p2sh(
     wallet_id: WalletId,
     request: QortalP2shSendRequest,
 ) -> Result<String> {
-    let wallet_meta = get_wallet_meta(&wallet_id)?;
-    let network = wallet_meta.to_network();
-    let network_type = network.network_type;
+    require_wallet_signing_session(&wallet_id)?;
+    let network_type = active_network_type(&wallet_id)?;
     let script_pubkey = validate_send_request(network_type, &request)?;
 
-    let (_db, repo) = open_wallet_db_for(&wallet_id)?;
+    let (db, repo) = open_wallet_db_for(&wallet_id)?;
     let secret = repo
         .get_wallet_secret(&wallet_id)?
         .ok_or_else(|| anyhow!("Wallet secret not found for {}", wallet_id))?;
 
-    let source_address = repo
-        .get_address_by_string(secret.account_id, &request.input)?
-        .ok_or_else(|| {
-            anyhow!(
-                "Input address {} is not owned by wallet {}",
-                request.input,
-                wallet_id
-            )
-        })?;
-    let source_key_id = source_address
-        .key_id
-        .ok_or_else(|| anyhow!("Input address is missing key metadata"))?;
+    let source_key_id =
+        qortal::resolve_qortal_source_key_id(&repo, secret.account_id, &wallet_id, &request.input)?;
 
     let key = repo
         .get_account_key_by_id(source_key_id)?
         .ok_or_else(|| anyhow!("Key group not found"))?;
-    if !key.spendable {
-        return Err(anyhow!(
-            "Input address belongs to a non-spendable key group"
-        ));
-    }
 
     let sapling_extsk_bytes = key
         .sapling_extsk
@@ -370,8 +353,8 @@ pub async fn qortal_send_p2sh(
         .as_ref()
         .or(secret.orchard_extsk.as_ref())
         .map(|bytes| {
-            OrchardExtendedSpendingKey::from_bytes(bytes)
-                .map_err(|e| anyhow!("Invalid Orchard spending key bytes: {}", e))
+            IronwoodExtendedSpendingKey::from_bytes(bytes)
+                .map_err(|e| anyhow!("Invalid Ironwood spending key bytes: {}", e))
         })
         .transpose()?;
 
@@ -390,7 +373,7 @@ pub async fn qortal_send_p2sh(
             }
         }
         if let Some(bytes) = account_key.orchard_extsk.as_ref() {
-            if let Ok(parsed) = OrchardExtendedSpendingKey::from_bytes(bytes) {
+            if let Ok(parsed) = IronwoodExtendedSpendingKey::from_bytes(bytes) {
                 orchard_keys_by_id.insert(key_id, parsed);
             }
         }
@@ -398,14 +381,12 @@ pub async fn qortal_send_p2sh(
 
     let notes = repo.get_unspent_selectable_notes_filtered(
         secret.account_id,
+        Some(vec![source_key_id]),
         None,
-        Some(vec![source_address
-            .id
-            .ok_or_else(|| anyhow!("Input address row id missing"))?]),
     )?;
     if notes.is_empty() {
         return Err(anyhow!(
-            "Input address {} has no spendable shielded notes",
+            "Input address {} belongs to a key group with no spendable shielded notes",
             request.input
         ));
     }
@@ -413,7 +394,7 @@ pub async fn qortal_send_p2sh(
     let spendability = sync_control::require_spendability_ready_with_sync_trigger(&wallet_id)?;
     let orchard_anchor = if notes
         .iter()
-        .any(|note| note.note_type == pirate_core::selection::NoteType::Orchard)
+        .any(|note| note.note_type == pirate_core::selection::NoteType::Ironwood)
         || request.output.iter().any(|output| {
             output.addr.starts_with("pirate1")
                 || output.addr.starts_with("pirate-test1")
@@ -428,7 +409,7 @@ pub async fn qortal_send_p2sh(
 
     let has_orchard_spends = notes
         .iter()
-        .any(|note| note.note_type == pirate_core::selection::NoteType::Orchard);
+        .any(|note| note.note_type == pirate_core::selection::NoteType::Ironwood);
     let has_orchard_outputs = request.output.iter().any(|output| {
         output.addr.starts_with("pirate1")
             || output.addr.starts_with("pirate-test1")
@@ -437,27 +418,43 @@ pub async fn qortal_send_p2sh(
     let use_orchard_change = has_orchard_spends || has_orchard_outputs;
     let target_height = u32::try_from(spendability.target_height)
         .map_err(|_| anyhow!("Target height exceeds u32"))?;
+    let sync_state = pirate_storage_sqlite::SyncStateStorage::new(&db).load_sync_state()?;
+    let ironwood_activation_height = Network::from_type(network_type)
+        .ironwood_activation_height
+        .or(sync_state.ironwood_activation_height);
     let use_sapling_internal_change = !use_orchard_change
-        && pirate_core::sapling_internal_change_active(&network, u64::from(target_height));
+        && pirate_core::sapling_internal_change_active_with_resolved_height(
+            network_type,
+            u64::from(target_height),
+            ironwood_activation_height,
+        );
 
     let change_index =
         resolve_fixed_internal_change_index(&repo, secret.account_id, source_key_id)?;
     if use_orchard_change || use_sapling_internal_change {
-        let (change_addr, address_type) = if use_orchard_change {
+        let (change_addr, address_type, diversifier_index_88) = if use_orchard_change {
             let orchard_key = default_orchard_key
                 .as_ref()
-                .ok_or_else(|| anyhow!("Orchard spending key required for Orchard change"))?;
+                .ok_or_else(|| anyhow!("Ironwood spending key required for Ironwood change"))?;
             let address = orchard_key
                 .to_extended_fvk()
                 .address_at_internal(change_index)
                 .encode_for_network(network_type)?;
-            (address, pirate_storage_sqlite::AddressType::Orchard)
+            let mut index = [0u8; 11];
+            index[..4].copy_from_slice(&change_index.to_le_bytes());
+            (address, pirate_storage_sqlite::AddressType::Ironwood, index)
         } else {
-            let address = default_sapling_key
-                .to_internal_fvk()
-                .derive_address(change_index)
-                .encode_for_network(network_type);
-            (address, pirate_storage_sqlite::AddressType::Sapling)
+            let internal_fvk = default_sapling_key.to_internal_fvk();
+            let payment_address = internal_fvk.derive_address(change_index);
+            let index = internal_fvk
+                .diversifier_index(&payment_address)
+                .map(|(index, _)| index)
+                .ok_or_else(|| anyhow!("Unable to recover Sapling change address index"))?;
+            (
+                payment_address.encode_for_network(network_type),
+                pirate_storage_sqlite::AddressType::Sapling,
+                index,
+            )
         };
 
         let change_address = pirate_storage_sqlite::Address {
@@ -465,6 +462,7 @@ pub async fn qortal_send_p2sh(
             key_id: Some(source_key_id),
             account_id: secret.account_id,
             diversifier_index: change_index,
+            diversifier_index_88: Some(diversifier_index_88),
             address: change_addr,
             address_type,
             label: None,
@@ -478,12 +476,13 @@ pub async fn qortal_send_p2sh(
     let signed = build_qortal_p2sh_funding_transaction(QortalP2shFundingPlan {
         network_type,
         default_sapling_spending_key: &default_sapling_key,
-        default_orchard_spending_key: default_orchard_key.as_ref(),
+        default_ironwood_spending_key: default_orchard_key.as_ref(),
         sapling_spending_keys_by_id: sapling_keys_by_id,
-        orchard_spending_keys_by_id: orchard_keys_by_id,
+        ironwood_spending_keys_by_id: orchard_keys_by_id,
         available_notes: notes,
         target_height,
-        orchard_anchor,
+        ironwood_activation_height,
+        ironwood_anchor: orchard_anchor,
         change_diversifier_index: change_index,
         recipients,
         fee: request.fee,
@@ -492,7 +491,7 @@ pub async fn qortal_send_p2sh(
     })?;
 
     let signed = signed_tx_from_core(signed);
-    tx_flow::broadcast_tx(signed).await
+    tx_flow::broadcast_tx_for_wallet(wallet_id, signed).await
 }
 
 pub async fn qortal_redeem_p2sh(
@@ -500,6 +499,13 @@ pub async fn qortal_redeem_p2sh(
     request: QortalP2shRedeemRequest,
 ) -> Result<String> {
     let network_type = active_network_type(&wallet_id)?;
+    let known_activation_height = {
+        let (db, _repo) = open_wallet_db_for(&wallet_id)?;
+        let sync_state = pirate_storage_sqlite::SyncStateStorage::new(&db).load_sync_state()?;
+        Network::from_type(network_type)
+            .ironwood_activation_height
+            .or(sync_state.ironwood_activation_height)
+    };
     let (redeem_script, txid, secret, privkey_bytes, input_address) =
         validate_redeem_request(network_type, &request)?;
 
@@ -513,13 +519,26 @@ pub async fn qortal_redeem_p2sh(
     let client = pirate_sync_lightd::LightClient::with_config(client_config);
     client.connect().await?;
 
-    let latest_height = client.get_latest_block().await?;
+    let info = client.get_lightd_info().await?;
+    let latest_height = info.block_height;
     let target_height =
         u32::try_from(latest_height).map_err(|_| anyhow!("Latest block height exceeds u32"))?;
+    let ironwood_activation_height = pirate_sync_lightd::resolve_ironwood_activation_height(
+        &client,
+        network_type,
+        latest_height,
+        &info.consensus_branch_id,
+        known_activation_height,
+    )
+    .await?;
+    if ironwood_activation_height != known_activation_height {
+        let (db, _repo) = open_wallet_db_for(&wallet_id)?;
+        pirate_storage_sqlite::SyncStateStorage::new(&db)
+            .set_ironwood_activation_height(ironwood_activation_height)?;
+    }
 
     let funding_raw = client.get_transaction(&txid).await?;
-    let funding_tx = Transaction::read(&funding_raw[..], BranchId::Nu5)
-        .or_else(|_| Transaction::read(&funding_raw[..], BranchId::Canopy))
+    let funding_tx = read_pirate_transaction(&funding_raw)
         .map_err(|e| anyhow!("Failed to parse funding transaction: {}", e))?;
     let funding_output = funding_tx
         .transparent_bundle()
@@ -541,10 +560,10 @@ pub async fn qortal_redeem_p2sh(
     }) {
         let tree_state = client.get_tree_state(latest_height).await?;
         let anchor_bytes = tx_flow::parse_orchard_root_from_tree_state(&tree_state)
-            .ok_or_else(|| anyhow!("Lightwalletd did not return a valid Orchard tree root"))?;
+            .ok_or_else(|| anyhow!("Lightwalletd did not return a valid Ironwood tree root"))?;
         let anchor =
             Option::<orchard::tree::Anchor>::from(orchard::tree::Anchor::from_bytes(anchor_bytes))
-                .ok_or_else(|| anyhow!("Lightwalletd returned an invalid Orchard anchor"))?;
+                .ok_or_else(|| anyhow!("Lightwalletd returned an invalid Ironwood anchor"))?;
         Some(anchor)
     } else {
         None
@@ -560,7 +579,8 @@ pub async fn qortal_redeem_p2sh(
     let signed = build_qortal_p2sh_redeem_transaction(QortalP2shRedeemPlan {
         network_type,
         target_height,
-        orchard_anchor,
+        ironwood_activation_height,
+        ironwood_anchor: orchard_anchor,
         funding_txid: txid,
         funding_coin: funding_output,
         recipients,
@@ -588,8 +608,8 @@ mod tests {
     };
     use crate::api::NetworkType;
     use crate::models::Output;
-    use pirate_core::keys::OrchardExtendedSpendingKey;
-    use pirate_core::network::PirateNetwork;
+    use pirate_core::keys::IronwoodExtendedSpendingKey;
+    use pirate_core::transaction::PirateNetwork;
     use zcash_keys::address::Address as RecipientAddress;
     use zcash_transparent::address::TransparentAddress;
 
@@ -605,7 +625,7 @@ mod tests {
     }
 
     fn sample_output() -> Output {
-        let orchard_key = OrchardExtendedSpendingKey::master(&[7u8; 32]).unwrap();
+        let orchard_key = IronwoodExtendedSpendingKey::master(&[7u8; 32]).unwrap();
         let orchard_address = orchard_key
             .to_extended_fvk()
             .address_at(0)
@@ -782,8 +802,8 @@ mod tests {
     }
 
     #[test]
-    fn orchard_recipients_are_accepted_when_valid() {
-        let orchard_key = OrchardExtendedSpendingKey::master(&[7u8; 32]).unwrap();
+    fn ironwood_recipients_are_accepted_when_valid() {
+        let orchard_key = IronwoodExtendedSpendingKey::master(&[7u8; 32]).unwrap();
         let orchard_address = orchard_key
             .to_extended_fvk()
             .address_at(0)
@@ -799,7 +819,7 @@ mod tests {
         assert_eq!(recipients.len(), 1);
         assert!(matches!(
             recipients[0],
-            pirate_core::QortalRecipient::Orchard { .. }
+            pirate_core::QortalRecipient::Ironwood { .. }
         ));
     }
 }

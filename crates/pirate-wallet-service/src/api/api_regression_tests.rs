@@ -1,8 +1,10 @@
+use super::qortal::resolve_qortal_source_key_id;
 use super::tx_flow::{
-    add_pending_change, auto_select_spend_key_id_for_amount, choose_multi_key_change_sink_key_id,
-    clear_pending_changes, has_pending_changes, infer_contributing_key_ids_for_amount,
-    normalize_filter_ids, note_balances_by_key_id, resolve_pending_change, resolve_spend_key_id,
-    txid_hex_variants_from_bytes, SpendSelectionAnchors,
+    add_pending_change, auto_select_spend_key_id_for_amount, choose_auto_spend_key_id_for_amount,
+    choose_multi_key_change_sink_key_id, clear_pending_changes, has_pending_changes,
+    infer_contributing_key_ids_for_amount, normalize_filter_ids, note_balances_by_key_id,
+    resolve_pending_change, resolve_spend_key_id, txid_hex_variants_from_bytes,
+    SpendSelectionAnchors,
 };
 use super::*;
 use incrementalmerkletree::Retention;
@@ -52,7 +54,7 @@ fn test_selection_anchors(anchor_height: u64) -> SpendSelectionAnchors {
         target_height: anchor_height.saturating_add(1),
         conservative_anchor_height: anchor_height,
         sapling_anchor_height: anchor_height,
-        orchard_anchor_height: anchor_height,
+        ironwood_anchor_height: anchor_height,
     }
 }
 
@@ -85,17 +87,28 @@ fn insert_account_key(
 }
 
 fn insert_address(repo: &Repository, account_id: i64, key_id: i64, tag: &str) -> i64 {
+    insert_address_with_scope(repo, account_id, key_id, tag, AddressScope::External)
+}
+
+fn insert_address_with_scope(
+    repo: &Repository,
+    account_id: i64,
+    key_id: i64,
+    tag: &str,
+    address_scope: AddressScope,
+) -> i64 {
     let address = Address {
         id: None,
         key_id: Some(key_id),
         account_id,
         diversifier_index: 0,
+        diversifier_index_88: None,
         address: format!("test-{}-{}", key_id, tag),
         address_type: AddressType::Sapling,
         label: None,
         created_at: chrono::Utc::now().timestamp(),
         color_tag: ColorTag::None,
-        address_scope: AddressScope::External,
+        address_scope,
     };
     repo.upsert_address(&address).unwrap();
     repo.get_all_addresses(account_id)
@@ -113,6 +126,18 @@ fn insert_sapling_note(
     value_zat: u64,
     tx_tag: u8,
     position: i64,
+) -> [u8; 32] {
+    insert_sapling_note_for_address(repo, account_id, key_id, value_zat, tx_tag, position, None)
+}
+
+fn insert_sapling_note_for_address(
+    repo: &Repository,
+    account_id: i64,
+    key_id: i64,
+    value_zat: u64,
+    tx_tag: u8,
+    position: i64,
+    address_id: Option<i64>,
 ) -> [u8; 32] {
     let seed = [tx_tag.max(1); 32];
     let extsk = SaplingExtendedSpendingKey::master(&seed);
@@ -138,7 +163,7 @@ fn insert_sapling_note(
         height: 1_000,
         txid: vec![tx_tag; 32],
         output_index: tx_tag as i64,
-        address_id: None,
+        address_id,
         spent_txid: None,
         diversifier: None,
         note: Some(note_blob),
@@ -199,6 +224,142 @@ fn test_txid_hex_variants_cover_both_byte_orders() {
     let variants = txid_hex_variants_from_bytes(&txid);
     assert!(variants.contains(&hex::encode(&txid)));
     assert!(variants.contains(&hex::encode(&reversed)));
+}
+
+#[test]
+fn addressed_deposit_preserves_output_identity_and_local_confirmations() {
+    let address = Address {
+        id: Some(7),
+        key_id: Some(3),
+        account_id: 1,
+        diversifier_index: 4,
+        diversifier_index_88: None,
+        address: "pirate1-test-deposit".to_string(),
+        address_type: AddressType::Ironwood,
+        label: None,
+        created_at: 1,
+        color_tag: ColorTag::None,
+        address_scope: AddressScope::Internal,
+    };
+    let addresses_by_id = HashMap::from([(7, address.clone())]);
+    let addresses_by_string = HashMap::from([(address.address.clone(), address.clone())]);
+    let deposit = addressed_deposit_from_record(
+        ReceivedNoteRecord {
+            txid: "ab".repeat(32),
+            note_type: DbNoteType::Ironwood,
+            output_index: 9,
+            value: 9_007_199_254_740_993,
+            height: 100,
+            timestamp: Some(1_234),
+            address_id: Some(7),
+            note: None,
+        },
+        &addresses_by_id,
+        &addresses_by_string,
+        NetworkType::Mainnet,
+        105,
+    )
+    .unwrap();
+
+    assert_eq!(deposit.pool, ShieldedAddressType::Ironwood);
+    assert_eq!(deposit.output_index, 9);
+    assert_eq!(deposit.address, address.address);
+    assert_eq!(deposit.address_scope, DepositAddressScope::Internal);
+    assert_eq!(deposit.height, Some(100));
+    assert_eq!(deposit.confirmations, 6);
+    assert!(deposit.confirmed);
+}
+
+#[test]
+fn addressed_deposit_represents_unconfirmed_height_as_none() {
+    let address = Address {
+        id: Some(8),
+        key_id: None,
+        account_id: 1,
+        diversifier_index: 0,
+        diversifier_index_88: None,
+        address: "zs1-unconfirmed-deposit".to_string(),
+        address_type: AddressType::Sapling,
+        label: None,
+        created_at: 1,
+        color_tag: ColorTag::None,
+        address_scope: AddressScope::External,
+    };
+    let addresses_by_id = HashMap::from([(8, address.clone())]);
+    let addresses_by_string = HashMap::from([(address.address.clone(), address)]);
+    let deposit = addressed_deposit_from_record(
+        ReceivedNoteRecord {
+            txid: "cd".repeat(32),
+            note_type: DbNoteType::Sapling,
+            output_index: 0,
+            value: 10_000,
+            height: 0,
+            timestamp: None,
+            address_id: Some(8),
+            note: None,
+        },
+        &addresses_by_id,
+        &addresses_by_string,
+        NetworkType::Mainnet,
+        500,
+    )
+    .unwrap();
+
+    assert_eq!(deposit.height, None);
+    assert_eq!(deposit.timestamp, None);
+    assert_eq!(deposit.confirmations, 0);
+    assert!(!deposit.confirmed);
+}
+
+#[test]
+fn addressed_deposit_recovers_a_missing_legacy_address_link() {
+    let seed = [0x51; 32];
+    let extsk = SaplingExtendedSpendingKey::master(&seed);
+    let (_, payment_address) = extsk.default_address();
+    let rseed = [0x52; 32];
+    let mut note_blob = Vec::with_capacity(1 + 43 + 1 + 32);
+    note_blob.push(1);
+    note_blob.extend_from_slice(&payment_address.to_bytes());
+    note_blob.push(0x02);
+    note_blob.extend_from_slice(&rseed);
+    let address_string = PaymentAddress {
+        inner: payment_address,
+    }
+    .encode_for_network(NetworkType::Mainnet);
+    let address = Address {
+        id: Some(9),
+        key_id: None,
+        account_id: 1,
+        diversifier_index: 0,
+        diversifier_index_88: None,
+        address: address_string.clone(),
+        address_type: AddressType::Sapling,
+        label: None,
+        created_at: 1,
+        color_tag: ColorTag::None,
+        address_scope: AddressScope::External,
+    };
+    let addresses_by_string = HashMap::from([(address_string.clone(), address)]);
+    let deposit = addressed_deposit_from_record(
+        ReceivedNoteRecord {
+            txid: "ef".repeat(32),
+            note_type: DbNoteType::Sapling,
+            output_index: 2,
+            value: 42_000,
+            height: 200,
+            timestamp: Some(2_000),
+            address_id: None,
+            note: Some(note_blob),
+        },
+        &HashMap::new(),
+        &addresses_by_string,
+        NetworkType::Mainnet,
+        200,
+    )
+    .unwrap();
+
+    assert_eq!(deposit.address, address_string);
+    assert_eq!(deposit.address_scope, DepositAddressScope::External);
 }
 
 #[test]
@@ -264,7 +425,100 @@ fn test_resolve_spend_key_id_manual_and_address_filters() {
 }
 
 #[test]
-fn test_auto_select_key_group_sapling_orchard_mixed_matrix() {
+fn test_qortal_source_address_selects_internal_change_in_owning_key_group() {
+    let (db, account_id) = setup_repo();
+    let repo = Repository::new(&db);
+
+    let selected_key = insert_account_key(
+        &repo,
+        account_id,
+        KeyType::Seed,
+        true,
+        true,
+        true,
+        "selected",
+    );
+    let other_key = insert_account_key(
+        &repo,
+        account_id,
+        KeyType::ImportSpend,
+        true,
+        true,
+        true,
+        "other",
+    );
+    let external_address = insert_address(&repo, account_id, selected_key, "external");
+    let internal_address = insert_address_with_scope(
+        &repo,
+        account_id,
+        selected_key,
+        "internal",
+        AddressScope::Internal,
+    );
+    let other_address = insert_address(&repo, account_id, other_key, "other");
+    let external_address_string = repo
+        .get_all_addresses(account_id)
+        .unwrap()
+        .into_iter()
+        .find(|address| address.id == Some(external_address))
+        .unwrap()
+        .address;
+    let wallet_id = "test-wallet".to_string();
+
+    assert_eq!(
+        resolve_qortal_source_key_id(&repo, account_id, &wallet_id, &external_address_string)
+            .unwrap(),
+        selected_key
+    );
+
+    insert_sapling_note_for_address(
+        &repo,
+        account_id,
+        selected_key,
+        20,
+        0x20,
+        0,
+        Some(external_address),
+    );
+    insert_sapling_note_for_address(
+        &repo,
+        account_id,
+        selected_key,
+        30,
+        0x30,
+        1,
+        Some(internal_address),
+    );
+    insert_sapling_note_for_address(
+        &repo,
+        account_id,
+        other_key,
+        40,
+        0x40,
+        2,
+        Some(other_address),
+    );
+
+    let mut key_group_values = repo
+        .get_unspent_selectable_notes_filtered(account_id, Some(vec![selected_key]), None)
+        .unwrap()
+        .into_iter()
+        .map(|note| note.value)
+        .collect::<Vec<_>>();
+    key_group_values.sort_unstable();
+    assert_eq!(key_group_values, vec![20, 30]);
+
+    let exact_address_values = repo
+        .get_unspent_selectable_notes_filtered(account_id, None, Some(vec![external_address]))
+        .unwrap()
+        .into_iter()
+        .map(|note| note.value)
+        .collect::<Vec<_>>();
+    assert_eq!(exact_address_values, vec![20]);
+}
+
+#[test]
+fn test_auto_select_key_group_sapling_ironwood_mixed_matrix() {
     let (db, account_id) = setup_repo();
     let repo = Repository::new(&db);
 
@@ -350,6 +604,62 @@ fn test_auto_select_ignores_unspendable_keys() {
         auto_select_spend_key_id_for_amount(&repo, account_id, 30, test_selection_anchors(1_000))
             .unwrap(),
         Some(key_spendable)
+    );
+}
+
+#[test]
+fn test_auto_select_uses_one_pool_capability_aware_note_inventory() {
+    let (db, account_id) = setup_repo();
+    let repo = Repository::new(&db);
+
+    let sapling_key = insert_account_key(
+        &repo,
+        account_id,
+        KeyType::Seed,
+        true,
+        true,
+        false,
+        "sapling",
+    );
+    let ironwood_key = insert_account_key(
+        &repo,
+        account_id,
+        KeyType::Seed,
+        true,
+        false,
+        true,
+        "ironwood",
+    );
+    let locked_key = insert_account_key(
+        &repo,
+        account_id,
+        KeyType::ImportSpend,
+        false,
+        true,
+        true,
+        "locked",
+    );
+    let keys = repo.get_account_keys(account_id).unwrap();
+    let notes = vec![
+        SelectableNote::new(2_000, vec![1], 10, vec![1], 0).with_key_id(Some(sapling_key)),
+        SelectableNote::new_ironwood(1_400, vec![2], 10, vec![2], 0)
+            .with_key_id(Some(ironwood_key)),
+        // The Ironwood-only key cannot spend this Sapling note.
+        SelectableNote::new(9_000, vec![3], 10, vec![3], 0).with_key_id(Some(ironwood_key)),
+        SelectableNote::new(20_000, vec![4], 10, vec![4], 0).with_key_id(Some(locked_key)),
+    ];
+
+    assert_eq!(
+        choose_auto_spend_key_id_for_amount(&keys, &notes, 1_300),
+        Some(ironwood_key)
+    );
+    assert_eq!(
+        choose_auto_spend_key_id_for_amount(&keys, &notes, 1_500),
+        Some(sapling_key)
+    );
+    assert_eq!(
+        choose_auto_spend_key_id_for_amount(&keys, &notes, 2_100),
+        None
     );
 }
 
@@ -464,4 +774,127 @@ fn test_choose_multi_key_change_sink_uses_largest_contributor_without_seed() {
         choose_multi_key_change_sink_key_id(&account_keys_by_id, &contributing, &balances),
         Some(import_high)
     );
+}
+
+fn history_tx(txid: &str, height: u32, amount: i64) -> TxInfo {
+    TxInfo {
+        txid: txid.to_string(),
+        height: Some(height),
+        timestamp: height as i64,
+        amount,
+        fee: 1_000,
+        memo: None,
+        confirmed: true,
+        expired: false,
+        expiry_height: None,
+    }
+}
+
+#[test]
+fn transaction_cursor_remains_stable_when_new_history_is_prepended() {
+    let original = vec![
+        history_tx("e", 50, 5),
+        history_tx("d", 40, 4),
+        history_tx("c", 30, 3),
+        history_tx("b", 20, 2),
+        history_tx("a", 10, 1),
+    ];
+    let first = paginate_transaction_snapshot(&original, None, 2);
+    assert_eq!(
+        first
+            .transactions
+            .iter()
+            .map(|tx| tx.txid.as_str())
+            .collect::<Vec<_>>(),
+        vec!["e", "d"]
+    );
+
+    let mut updated = vec![history_tx("f", 60, 6)];
+    updated.extend(original);
+    let second = paginate_transaction_snapshot(&updated, first.next_cursor.as_ref(), 2);
+
+    assert_eq!(
+        second
+            .transactions
+            .iter()
+            .map(|tx| tx.txid.as_str())
+            .collect::<Vec<_>>(),
+        vec!["c", "b"]
+    );
+    assert_eq!(second.next_cursor.unwrap().txid, "b");
+}
+
+#[test]
+fn transaction_cursor_distinguishes_split_entries_by_amount() {
+    let history = vec![
+        history_tx("split", 20, 5),
+        history_tx("split", 20, -7),
+        history_tx("older", 10, 1),
+    ];
+    let first = paginate_transaction_snapshot(&history, None, 1);
+    let second = paginate_transaction_snapshot(&history, first.next_cursor.as_ref(), 1);
+
+    assert_eq!(first.transactions[0].amount, 5);
+    assert_eq!(second.transactions[0].amount, -7);
+}
+
+#[test]
+fn missing_transaction_cursor_resumes_at_the_next_ordered_entry() {
+    let history = vec![history_tx("e", 50, 5), history_tx("c", 30, 3)];
+    let removed_cursor = TransactionCursor {
+        height: Some(40),
+        txid: "d".to_string(),
+        amount: 4,
+    };
+
+    let page = paginate_transaction_snapshot(&history, Some(&removed_cursor), 2);
+
+    assert_eq!(page.transactions, vec![history[1].clone()]);
+    assert_eq!(page.next_cursor, None);
+}
+
+#[test]
+fn missing_pending_cursor_resumes_at_confirmed_history() {
+    let history = vec![
+        TxInfo {
+            txid: "pending-newer".to_string(),
+            height: None,
+            timestamp: 60,
+            amount: -10,
+            fee: 1,
+            memo: None,
+            confirmed: false,
+            expired: false,
+            expiry_height: Some(100),
+        },
+        history_tx("confirmed-new", 50, 5),
+        history_tx("confirmed-old", 40, 4),
+    ];
+    let removed_pending_cursor = TransactionCursor {
+        height: None,
+        txid: "pending".to_string(),
+        amount: -25,
+    };
+
+    let page = paginate_transaction_snapshot(&history, Some(&removed_pending_cursor), 2);
+
+    assert_eq!(page.transactions, history[1..]);
+}
+
+#[test]
+fn transaction_cursor_follows_an_entry_when_its_height_changes() {
+    let cursor = TransactionCursor {
+        height: Some(40),
+        txid: "d".to_string(),
+        amount: 4,
+    };
+    let updated = vec![
+        history_tx("e", 50, 5),
+        history_tx("d", 35, 4),
+        history_tx("c", 30, 3),
+    ];
+
+    let page = paginate_transaction_snapshot(&updated, Some(&cursor), 1);
+
+    assert_eq!(page.transactions, vec![updated[2].clone()]);
 }

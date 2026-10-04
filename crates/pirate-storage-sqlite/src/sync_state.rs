@@ -4,10 +4,14 @@
 //! automatic retry logic for database contention.
 
 use crate::{Database, Error, Result};
-use rusqlite::{params, types::ValueRef, ErrorCode, OptionalExtension, Transaction};
+use rusqlite::{
+    params, params_from_iter,
+    types::{Value, ValueRef},
+    ErrorCode, OptionalExtension, Transaction,
+};
 use std::collections::HashSet;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Maximum retry attempts for SQLITE_BUSY
 pub const MAX_BUSY_RETRIES: u32 = 5;
@@ -18,6 +22,8 @@ pub const BASE_BACKOFF_MS: u64 = 50;
 /// Maximum backoff duration in milliseconds
 pub const MAX_BACKOFF_MS: u64 = 1000;
 
+const CHAIN_BLOCK_UPSERT_ROWS: usize = 200;
+
 /// Sync state record
 #[derive(Debug, Clone)]
 pub struct SyncStateRow {
@@ -27,6 +33,8 @@ pub struct SyncStateRow {
     pub target_height: u64,
     /// Last checkpoint height
     pub last_checkpoint_height: u64,
+    /// Chain-derived Ironwood activation height, when resolved.
+    pub ironwood_activation_height: Option<u32>,
     /// Last update timestamp (ISO 8601)
     pub updated_at: String,
 }
@@ -50,6 +58,7 @@ impl Default for SyncStateRow {
             local_height: 0,
             target_height: 0,
             last_checkpoint_height: 0,
+            ironwood_activation_height: None,
             updated_at: chrono::Utc::now().to_rfc3339(),
         }
     }
@@ -139,7 +148,8 @@ impl<'a> SyncStateStorage<'a> {
                 .conn()
                 .query_row(
                     r#"
-                    SELECT local_height, target_height, last_checkpoint_height, updated_at
+                    SELECT local_height, target_height, last_checkpoint_height,
+                           ironwood_activation_height, updated_at
                     FROM sync_state
                     WHERE id = 1
                     "#,
@@ -162,13 +172,35 @@ impl<'a> SyncStateStorage<'a> {
                                         last_checkpoint_height_i64,
                                     )
                                 })?,
-                            updated_at: row.get(3)?,
+                            ironwood_activation_height: row
+                                .get::<_, Option<i64>>(3)?
+                                .map(|height| {
+                                    u32::try_from(height).map_err(|_| {
+                                        rusqlite::Error::IntegralValueOutOfRange(3, height)
+                                    })
+                                })
+                                .transpose()?,
+                            updated_at: row.get(4)?,
                         })
                     },
                 )
                 .optional()?;
 
             Ok(row.unwrap_or_default())
+        })
+    }
+
+    /// Persist the chain-derived Ironwood activation height.
+    pub fn set_ironwood_activation_height(&self, height: Option<u32>) -> Result<()> {
+        let height = height.map(i64::from);
+        let updated_at = chrono::Utc::now().to_rfc3339();
+
+        self.execute_with_retry(|| {
+            self.db.conn().execute(
+                "UPDATE sync_state SET ironwood_activation_height = ?1, updated_at = ?2 WHERE id = 1",
+                params![height, updated_at],
+            )?;
+            Ok(())
         })
     }
 
@@ -245,6 +277,33 @@ impl<'a> SyncStateStorage<'a> {
         })
     }
 
+    /// Atomically advance the durable sync cursor and its canonical reorg window.
+    ///
+    /// Keeping these writes in one transaction prevents a crash from leaving the
+    /// cursor ahead of the hashes needed to validate or rewind that cursor.
+    pub fn save_sync_progress(
+        &self,
+        blocks: &[ChainBlockRow],
+        local_height: u64,
+        target_height: u64,
+        last_checkpoint_height: u64,
+        reorg_window: u64,
+    ) -> Result<()> {
+        self.execute_with_retry(|| {
+            let tx = self.db.conn().unchecked_transaction()?;
+            Self::save_chain_blocks_tx(&tx, blocks)?;
+            Self::save_sync_state_tx(&tx, local_height, target_height, last_checkpoint_height)?;
+
+            if let Some(tip_height) = blocks.last().map(|block| block.height) {
+                let retain_from = to_sql_i64(tip_height.saturating_sub(reorg_window))?;
+                tx.execute("DELETE FROM chain_blocks WHERE height < ?1", [retain_from])?;
+            }
+
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     /// Save canonical block metadata inside an existing transaction.
     pub fn save_chain_blocks_tx(tx: &Transaction<'_>, blocks: &[ChainBlockRow]) -> Result<()> {
         if blocks.is_empty() {
@@ -252,26 +311,35 @@ impl<'a> SyncStateStorage<'a> {
         }
 
         let updated_at = chrono::Utc::now().to_rfc3339();
-        let mut stmt = tx.prepare(
-            r#"
-            INSERT INTO chain_blocks (height, hash, prev_hash, time, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5)
-            ON CONFLICT(height) DO UPDATE SET
-                hash = excluded.hash,
-                prev_hash = excluded.prev_hash,
-                time = excluded.time,
-                updated_at = excluded.updated_at
-            "#,
-        )?;
+        for chunk in blocks.chunks(CHAIN_BLOCK_UPSERT_ROWS) {
+            let placeholders = std::iter::repeat_n("(?, ?, ?, ?, ?)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                r#"
+                INSERT INTO chain_blocks (height, hash, prev_hash, time, updated_at)
+                VALUES {placeholders}
+                ON CONFLICT(height) DO UPDATE SET
+                    hash = excluded.hash,
+                    prev_hash = excluded.prev_hash,
+                    time = excluded.time,
+                    updated_at = excluded.updated_at
+                WHERE chain_blocks.hash != excluded.hash
+                   OR chain_blocks.prev_hash != excluded.prev_hash
+                   OR chain_blocks.time != excluded.time
+                "#
+            );
+            let mut values = Vec::with_capacity(chunk.len() * 5);
+            for block in chunk {
+                values.push(Value::Integer(to_sql_i64(block.height)?));
+                values.push(Value::Blob(block.hash.clone()));
+                values.push(Value::Blob(block.prev_hash.clone()));
+                values.push(Value::Integer(i64::from(block.time)));
+                values.push(Value::Text(updated_at.clone()));
+            }
 
-        for block in blocks {
-            stmt.execute(params![
-                to_sql_i64(block.height)?,
-                &block.hash,
-                &block.prev_hash,
-                i64::from(block.time),
-                &updated_at
-            ])?;
+            tx.prepare_cached(&sql)?
+                .execute(params_from_iter(values.iter()))?;
         }
 
         Ok(())
@@ -293,6 +361,33 @@ impl<'a> SyncStateStorage<'a> {
                     chain_block_from_row,
                 )
                 .optional()
+                .map_err(Into::into)
+        })
+    }
+
+    /// Load canonical block metadata for an inclusive height range.
+    pub fn load_chain_blocks(
+        &self,
+        start_height: u64,
+        end_height: u64,
+    ) -> Result<Vec<ChainBlockRow>> {
+        if start_height > end_height {
+            return Ok(Vec::new());
+        }
+        let start_height = to_sql_i64(start_height)?;
+        let end_height = to_sql_i64(end_height)?;
+        self.query_with_retry(|| {
+            let mut statement = self.db.conn().prepare(
+                r#"
+                SELECT height, hash, prev_hash, time
+                FROM chain_blocks
+                WHERE height BETWEEN ?1 AND ?2
+                ORDER BY height ASC
+                "#,
+            )?;
+            let rows =
+                statement.query_map(params![start_height, end_height], chain_block_from_row)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(Into::into)
         })
     }
@@ -432,17 +527,38 @@ pub fn atomic_sync_update(
     Ok(())
 }
 
-/// Truncate data above a specific height (for rollback)
-pub fn truncate_above_height(db: &mut Database, height: u64) -> Result<()> {
-    let height_u64 = height;
-    let height = to_sql_i64(height_u64)?;
-    let queue_end_exclusive = to_sql_i64(height_u64.saturating_add(1))?;
+/// Truncate wallet data above `height` and rewind both commitment trees to their
+/// newest common checkpoint at or below it.
+///
+/// The returned height is the commitment-tree replay point. It can be lower
+/// than `height` because ShardTree intentionally prunes old checkpoints. Callers
+/// must resume compact-block processing at `returned_height + 1` so that tree
+/// state and the persisted sync cursor cannot diverge.
+pub fn truncate_above_height(db: &Database, height: u64) -> Result<u64> {
+    let total_start = Instant::now();
+    let requested_height = height;
+    let height = to_sql_i64(requested_height)?;
+    let queue_end_exclusive = to_sql_i64(requested_height.saturating_add(1))?;
     let master_key = db.master_key().clone();
-    let tx = db.transaction()?;
+    let tx = db.unchecked_immediate_transaction()?;
+    let common_tree_checkpoint: Option<u32> = tx.query_row(
+        r#"
+        SELECT MAX(s.checkpoint_id)
+        FROM sapling_tree_checkpoints s
+        INNER JOIN orchard_tree_checkpoints o
+            ON o.checkpoint_id = s.checkpoint_id
+        WHERE s.checkpoint_id <= ?1
+        "#,
+        [height],
+        |row| row.get(0),
+    )?;
+    let tree_replay_height = common_tree_checkpoint.map(u64::from).unwrap_or(0);
+    let tree_replay_height_sql = to_sql_i64(tree_replay_height)?;
     let orphaned_spend_txids = collect_transaction_txids_above_height(&tx, height)?;
     let reset_spent_notes = reset_notes_spent_by_txids(&tx, &master_key, &orphaned_spend_txids)?;
     let deleted_unlinked_spends =
         delete_unlinked_spends_by_txids(&tx, &master_key, &orphaned_spend_txids)?;
+    let lookup_ms = total_start.elapsed().as_millis();
 
     // Delete notes above height.
     //
@@ -450,6 +566,7 @@ pub fn truncate_above_height(db: &mut Database, height: u64) -> Result<()> {
     // SQL comparison (`WHERE height > ?`) on encrypted bytes can behave
     // non-deterministically and wipe unrelated rows. We must decrypt each
     // height before deciding whether to prune.
+    let note_scan_start = Instant::now();
     let mut note_ids_to_delete: Vec<i64> = Vec::new();
     let mut remaining_notes_for_shards: Vec<(crate::models::NoteType, Option<i64>, i64)> =
         Vec::new();
@@ -463,7 +580,7 @@ pub fn truncate_above_height(db: &mut Database, height: u64) -> Result<()> {
             let position_cell = row.get_ref(3)?;
             let note_type = match note_type_str.as_str() {
                 "Sapling" => crate::models::NoteType::Sapling,
-                "Orchard" => crate::models::NoteType::Orchard,
+                "Orchard" => crate::models::NoteType::Ironwood,
                 other => {
                     tracing::warn!(
                         "Skipping note id {} during truncate: unknown note_type {}",
@@ -547,11 +664,13 @@ pub fn truncate_above_height(db: &mut Database, height: u64) -> Result<()> {
             delete_stmt.execute([note_id])?;
         }
     }
+    let note_scan_ms = note_scan_start.elapsed().as_millis();
 
     // Delete memos and transactions above height.
     //
     // Foreign keys are intentionally disabled for SQLCipher hot paths, so memos
     // need explicit cleanup before their transaction rows are removed.
+    let relational_delete_start = Instant::now();
     tx.execute(
         "DELETE FROM memos WHERE tx_id IN (SELECT id FROM transactions WHERE height > ?1)",
         [height],
@@ -573,9 +692,11 @@ pub fn truncate_above_height(db: &mut Database, height: u64) -> Result<()> {
         "DELETE FROM scan_queue WHERE range_end > ?1",
         [queue_end_exclusive],
     )?;
+    let relational_delete_ms = relational_delete_start.elapsed().as_millis();
 
     // Rewind commitment trees (Sapling + Orchard) using shardtree truncation.
     // This prevents stale/invalid anchors after rollback.
+    let tree_rewind_start = Instant::now();
     {
         use crate::shardtree_store::SqliteShardStore;
         use orchard::tree::MerkleHashOrchard;
@@ -604,18 +725,6 @@ pub fn truncate_above_height(db: &mut Database, height: u64) -> Result<()> {
             ORCHARD_SHARD_HEIGHT,
         >;
 
-        let checkpoint_at_or_below = |table_prefix: &'static str| -> Result<Option<BlockHeight>> {
-            let checkpoint_id: Option<u32> = tx.query_row(
-                &format!(
-                    "SELECT MAX(checkpoint_id) FROM {}_tree_checkpoints WHERE checkpoint_id <= ?1",
-                    table_prefix
-                ),
-                [height],
-                |row| row.get::<_, Option<u32>>(0),
-            )?;
-            Ok(checkpoint_id.map(BlockHeight::from))
-        };
-
         let clear_shardtree = |table_prefix: &'static str| -> Result<()> {
             tx.execute(
                 &format!("DELETE FROM {}_tree_checkpoint_marks_removed", table_prefix),
@@ -627,10 +736,14 @@ pub fn truncate_above_height(db: &mut Database, height: u64) -> Result<()> {
             )?;
             tx.execute(&format!("DELETE FROM {}_tree_shards", table_prefix), [])?;
             tx.execute(&format!("DELETE FROM {}_tree_cap", table_prefix), [])?;
+            tx.execute(
+                &format!("DELETE FROM {}_tree_retained_checkpoints", table_prefix),
+                [],
+            )?;
             Ok(())
         };
 
-        if let Some(checkpoint_id) = checkpoint_at_or_below(SAPLING_TABLE_PREFIX)? {
+        if let Some(checkpoint_id) = common_tree_checkpoint.map(BlockHeight::from) {
             let store = SqliteShardStore::<_, SaplingNode, SAPLING_SHARD_HEIGHT>::from_connection(
                 &tx,
                 SAPLING_TABLE_PREFIX,
@@ -643,7 +756,7 @@ pub fn truncate_above_height(db: &mut Database, height: u64) -> Result<()> {
             clear_shardtree(SAPLING_TABLE_PREFIX)?;
         }
 
-        if let Some(checkpoint_id) = checkpoint_at_or_below(ORCHARD_TABLE_PREFIX)? {
+        if let Some(checkpoint_id) = common_tree_checkpoint.map(BlockHeight::from) {
             let store =
                 SqliteShardStore::<_, MerkleHashOrchard, ORCHARD_SHARD_HEIGHT>::from_connection(
                     &tx,
@@ -657,9 +770,11 @@ pub fn truncate_above_height(db: &mut Database, height: u64) -> Result<()> {
             clear_shardtree(ORCHARD_TABLE_PREFIX)?;
         }
     }
+    let tree_rewind_ms = tree_rewind_start.elapsed().as_millis();
 
     // Rebuild derived shard metadata from remaining notes (used for deterministic
     // scannability gating and subtree-derived repair ranges).
+    let derived_state_start = Instant::now();
     tx.execute("DELETE FROM sapling_note_shards", [])?;
     tx.execute("DELETE FROM orchard_note_shards", [])?;
     for (note_type, position_opt, note_height) in remaining_notes_for_shards {
@@ -705,7 +820,7 @@ pub fn truncate_above_height(db: &mut Database, height: u64) -> Result<()> {
                     contains_marked = 1
                 "#
             }
-            crate::models::NoteType::Orchard => {
+            crate::models::NoteType::Ironwood => {
                 r#"
                 INSERT INTO orchard_note_shards (
                     shard_index,
@@ -745,20 +860,22 @@ pub fn truncate_above_height(db: &mut Database, height: u64) -> Result<()> {
         r#"
         UPDATE sync_state SET
             local_height = ?1,
-            last_checkpoint_height = (
-                SELECT COALESCE(MAX(height), 0) FROM frontier_snapshots WHERE height <= ?1
-            ),
+            last_checkpoint_height = ?1,
             updated_at = ?2
         WHERE id = 1
         "#,
-        params![height, updated_at],
+        params![tree_replay_height_sql, updated_at],
     )?;
 
     tx.execute(
         r#"
         UPDATE spendability_state SET
             spendable = 0,
-            target_height = CASE WHEN target_height > ?1 THEN ?1 ELSE target_height END,
+            target_height = CASE
+                WHEN rescan_required != 0 THEN target_height
+                WHEN target_height > ?1 THEN ?1
+                ELSE target_height
+            END,
             anchor_height = CASE WHEN anchor_height > ?1 THEN ?1 ELSE anchor_height END,
             validated_anchor_height = CASE
                 WHEN validated_anchor_height > ?1 THEN ?1
@@ -775,17 +892,40 @@ pub fn truncate_above_height(db: &mut Database, height: u64) -> Result<()> {
         "#,
         params![height, updated_at],
     )?;
+    let derived_state_ms = derived_state_start.elapsed().as_millis();
 
+    let commit_start = Instant::now();
     tx.commit()?;
+    let commit_ms = commit_start.elapsed().as_millis();
+    let total_ms = total_start.elapsed().as_millis();
+
+    pirate_core::debug_log::append_line(&format!(
+        r#"{{"timestamp":{},"location":"sync_state.rs:truncate_above_height","message":"truncate stage timing","data":{{"requested_height":{},"tree_replay_height":{},"lookup_ms":{},"note_scan_ms":{},"relational_delete_ms":{},"tree_rewind_ms":{},"derived_state_ms":{},"commit_ms":{},"total_ms":{},"notes_deleted":{}}}}}"#,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+        requested_height,
+        tree_replay_height,
+        lookup_ms,
+        note_scan_ms,
+        relational_delete_ms,
+        tree_rewind_ms,
+        derived_state_ms,
+        commit_ms,
+        total_ms,
+        note_ids_to_delete.len()
+    ));
 
     tracing::info!(
-        "Truncated data above height {} (notes_deleted={}, spent_reset={}, unlinked_spends_deleted={})",
-        height,
+        "Truncated data above height {} and rewound commitment trees to {} (notes_deleted={}, spent_reset={}, unlinked_spends_deleted={})",
+        requested_height,
+        tree_replay_height,
         note_ids_to_delete.len(),
         reset_spent_notes,
         deleted_unlinked_spends
     );
-    Ok(())
+    Ok(tree_replay_height)
 }
 
 fn collect_transaction_txids_above_height(
@@ -948,6 +1088,25 @@ mod tests {
     }
 
     #[test]
+    fn ironwood_activation_height_survives_scan_reset() {
+        let db = test_db();
+        let storage = SyncStateStorage::new(&db);
+
+        storage
+            .set_ironwood_activation_height(Some(4_200_060))
+            .unwrap();
+        storage.reset_sync_state(100).unwrap();
+
+        assert_eq!(
+            storage
+                .load_sync_state()
+                .unwrap()
+                .ironwood_activation_height,
+            Some(4_200_060)
+        );
+    }
+
+    #[test]
     fn test_update_individual_fields() {
         let db = test_db();
         let storage = SyncStateStorage::new(&db);
@@ -987,19 +1146,37 @@ mod tests {
 
     #[test]
     fn test_truncate_above_height() {
-        let mut db = test_db();
+        let db = test_db();
 
         // The function should succeed even with empty tables
-        truncate_above_height(&mut db, 1000).unwrap();
+        let replay_height = truncate_above_height(&db, 1000).unwrap();
 
         let storage = SyncStateStorage::new(&db);
         let state = storage.load_sync_state().unwrap();
-        assert_eq!(state.local_height, 1000);
+        assert_eq!(replay_height, 0);
+        assert_eq!(state.local_height, 0);
+    }
+
+    #[test]
+    fn truncate_preserves_known_target_after_rescan_gate_is_established() {
+        let db = test_db();
+        let spendability = crate::SpendabilityStateStorage::new(&db);
+        spendability
+            .begin_rescan(152_860, 152_849, "ERR_RESCAN_REQUIRED")
+            .unwrap();
+
+        truncate_above_height(&db, 152_849).unwrap();
+
+        let state = spendability.load_state().unwrap();
+        assert_eq!(state.target_height, 152_860);
+        assert_eq!(state.anchor_height, 152_849);
+        assert!(state.rescan_required);
+        assert_eq!(state.reason_code, "ERR_RESCAN_REQUIRED");
     }
 
     #[test]
     fn test_truncate_above_height_preserves_checkpoint_at_height() {
-        let mut db = test_db();
+        let db = test_db();
 
         for checkpoint_id in [100u32, 101u32, 105u32] {
             db.conn()
@@ -1017,7 +1194,7 @@ mod tests {
         }
 
         // Roll back to exactly 100. Checkpoint 100 must remain available.
-        truncate_above_height(&mut db, 100).unwrap();
+        assert_eq!(truncate_above_height(&db, 100).unwrap(), 100);
 
         let mut sapling_stmt = db
             .conn()
@@ -1043,8 +1220,36 @@ mod tests {
     }
 
     #[test]
+    fn test_truncate_replays_from_latest_common_tree_checkpoint() {
+        let db = test_db();
+        for checkpoint_id in [90u32, 100u32] {
+            db.conn()
+                .execute(
+                    "INSERT INTO sapling_tree_checkpoints (checkpoint_id, position) VALUES (?1, NULL)",
+                    [checkpoint_id],
+                )
+                .unwrap();
+        }
+        for checkpoint_id in [90u32, 95u32] {
+            db.conn()
+                .execute(
+                    "INSERT INTO orchard_tree_checkpoints (checkpoint_id, position) VALUES (?1, NULL)",
+                    [checkpoint_id],
+                )
+                .unwrap();
+        }
+
+        let replay_height = truncate_above_height(&db, 100).unwrap();
+
+        assert_eq!(replay_height, 90);
+        let state = SyncStateStorage::new(&db).load_sync_state().unwrap();
+        assert_eq!(state.local_height, 90);
+        assert_eq!(state.last_checkpoint_height, 90);
+    }
+
+    #[test]
     fn test_truncate_above_height_clears_trees_without_retained_checkpoint() {
-        let mut db = test_db();
+        let db = test_db();
 
         for prefix in ["sapling", "orchard"] {
             db.conn()
@@ -1083,19 +1288,30 @@ mod tests {
                     [],
                 )
                 .unwrap();
+            db.conn()
+                .execute(
+                    &format!(
+                        "INSERT INTO {}_tree_retained_checkpoints (checkpoint_id) VALUES (105)",
+                        prefix
+                    ),
+                    [],
+                )
+                .unwrap();
         }
 
-        truncate_above_height(&mut db, 100).unwrap();
+        assert_eq!(truncate_above_height(&db, 100).unwrap(), 0);
 
         for table in [
             "sapling_tree_cap",
             "sapling_tree_checkpoints",
             "sapling_tree_checkpoint_marks_removed",
             "sapling_tree_shards",
+            "sapling_tree_retained_checkpoints",
             "orchard_tree_cap",
             "orchard_tree_checkpoints",
             "orchard_tree_checkpoint_marks_removed",
             "orchard_tree_shards",
+            "orchard_tree_retained_checkpoints",
         ] {
             let count: i64 = db
                 .conn()
@@ -1127,8 +1343,134 @@ mod tests {
     }
 
     #[test]
+    fn chain_block_range_loads_once_in_height_order() {
+        let db = test_db();
+        let storage = SyncStateStorage::new(&db);
+        let blocks = (100..=110)
+            .map(|height| ChainBlockRow {
+                height,
+                hash: height.to_le_bytes().repeat(4),
+                prev_hash: height.saturating_sub(1).to_le_bytes().repeat(4),
+                time: u32::try_from(height).unwrap(),
+            })
+            .collect::<Vec<_>>();
+        storage.save_chain_blocks(&blocks).unwrap();
+
+        let loaded = storage.load_chain_blocks(103, 107).unwrap();
+
+        assert_eq!(
+            loaded.iter().map(|block| block.height).collect::<Vec<_>>(),
+            vec![103, 104, 105, 106, 107]
+        );
+        assert!(storage.load_chain_blocks(108, 107).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sync_progress_keeps_cursor_and_reorg_window_together() {
+        let db = test_db();
+        let storage = SyncStateStorage::new(&db);
+        let blocks = (100..=110)
+            .map(|height| ChainBlockRow {
+                height,
+                hash: height.to_le_bytes().repeat(4),
+                prev_hash: height.saturating_sub(1).to_le_bytes().repeat(4),
+                time: u32::try_from(height).unwrap(),
+            })
+            .collect::<Vec<_>>();
+
+        storage
+            .save_sync_progress(&blocks, 110, 200, 109, 3)
+            .unwrap();
+
+        let state = storage.load_sync_state().unwrap();
+        assert_eq!(state.local_height, 110);
+        assert_eq!(state.target_height, 200);
+        assert_eq!(state.last_checkpoint_height, 109);
+        assert!(storage.load_chain_block(106).unwrap().is_none());
+        for height in 107..=110 {
+            assert!(storage.load_chain_block(height).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn sync_progress_rolls_back_chain_rows_when_cursor_update_fails() {
+        let db = test_db();
+        let storage = SyncStateStorage::new(&db);
+        let block = ChainBlockRow {
+            height: 123,
+            hash: vec![1u8; 32],
+            prev_hash: vec![2u8; 32],
+            time: 456,
+        };
+
+        assert!(storage
+            .save_sync_progress(&[block], u64::MAX, 200, 100, 2_000)
+            .is_err());
+        assert!(storage.load_chain_block(123).unwrap().is_none());
+        assert_eq!(storage.load_sync_state().unwrap().local_height, 0);
+    }
+
+    #[test]
+    fn chain_block_batches_upsert_atomically_without_rewriting_matches() {
+        let db = test_db();
+        let storage = SyncStateStorage::new(&db);
+        let mut blocks = (1_000..1_450)
+            .map(|height| ChainBlockRow {
+                height,
+                hash: height.to_le_bytes().repeat(4),
+                prev_hash: height.saturating_sub(1).to_le_bytes().repeat(4),
+                time: u32::try_from(height).unwrap(),
+            })
+            .collect::<Vec<_>>();
+
+        storage.save_chain_blocks(&blocks).unwrap();
+        let count: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM chain_blocks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 450);
+
+        let original_updated_at: String = db
+            .conn()
+            .query_row(
+                "SELECT updated_at FROM chain_blocks WHERE height = 1213",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        storage.save_chain_blocks(&blocks).unwrap();
+        let unchanged_updated_at: String = db
+            .conn()
+            .query_row(
+                "SELECT updated_at FROM chain_blocks WHERE height = 1213",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unchanged_updated_at, original_updated_at);
+
+        std::thread::sleep(Duration::from_millis(2));
+        blocks[213].hash = vec![9; 32];
+        storage.save_chain_blocks(&blocks).unwrap();
+        assert_eq!(
+            storage.load_chain_block(1_213).unwrap().unwrap().hash,
+            vec![9; 32]
+        );
+        let changed_updated_at: String = db
+            .conn()
+            .query_row(
+                "SELECT updated_at FROM chain_blocks WHERE height = 1213",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_ne!(changed_updated_at, original_updated_at);
+    }
+
+    #[test]
     fn test_truncate_above_height_unspends_rolled_back_spend() {
-        let mut db = test_db();
+        let db = test_db();
         let spend_txid = [7u8; 32];
         let note_txid = [3u8; 32];
 
@@ -1163,7 +1505,7 @@ mod tests {
             .unwrap();
         }
 
-        truncate_above_height(&mut db, 100).unwrap();
+        truncate_above_height(&db, 100).unwrap();
 
         let repo = Repository::new(&db);
         let unspent = repo.get_unspent_notes(1).unwrap();
